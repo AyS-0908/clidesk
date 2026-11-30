@@ -3,7 +3,7 @@
 
 // The version shown in the pane's title « CLIDESK (version) »: the same as .claude-plugin/plugin.json
 // (bump both). A running session keeps the copy it started with; the title tells which one runs.
-export const VERSION = '0.13.6'
+export const VERSION = '1.0.0'
 
 // ---------- Sessions ----------
 
