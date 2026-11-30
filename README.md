@@ -1,6 +1,6 @@
-# CliDesk
+# CLIdesk
 
-### Claude Desktop in the CLI.
+### Claude Desktop in the CLI!
 
 > A Claude Code plugin for the CLI, displaying a pane inside your terminal to:
 > - view your sessions in a blink
@@ -8,15 +8,15 @@
 
 | Your open sessions, by group | A session's links and changed files |
 |---|---|
-| ![The CliDesk pane: open Claude Code sessions in two groups and No group](docs/sessions.png) | ![The CliDesk pane: one session unfolded, with the links of its answers and the files changed in its folder](docs/session-details.png) |
-| **Assign a session to a group** | **Rename a session (in CliDesk only)** |
+| ![The CLIdesk pane: open Claude Code sessions in two groups and No group](docs/sessions.png) | ![The CLIdesk pane: one session unfolded, with the links of its answers and the files changed in its folder](docs/session-details.png) |
+| **Assign a session to a group** | **Rename a session (in CLIdesk only)** |
 | ![The Move to list under a session: its groups, No group and New group](docs/move-to-group.png) | ![The Name field under a session, with a new name typed](docs/rename.png) |
 | **Close a waiting session, after a confirmation** | **Settings** |
 | ![The close question under a session, with Yes, close and Cancel](docs/close.png) | ![The settings page: background, where a session opens, RAM line](docs/settings.png) |
 
 Windows only. Terminal only: it lists the Claude Code sessions running in a terminal, not the Claude desktop app's.
 
-CliDesk is an independent project, not affiliated with or endorsed by Anthropic.
+CLIdesk is an independent project, not affiliated with or endorsed by Anthropic.
 
 ## Install
 
@@ -45,7 +45,7 @@ Requirements: Windows with Windows Terminal (`wt`), Claude Code, Windows PowerSh
 - The pane lists only the terminal sessions that are running now, in the groups you make, then « No group », then a line « Other Claude programs » with their memory. An old conversation is reopened with Claude Code's own `claude --resume`.
 - Each session shows a mark (✓ this session, ● working, ○ waiting), its title, and a grey line: model and effort (« O5.5·H »), memory, prompt-cache time, last activity.
 - Per session:
-  - ✎ gives it a name shown in CliDesk only (Claude's own `/rename` renames it in Claude).
+  - ✎ gives it a name shown in CLIdesk only (Claude's own `/rename` renames it in Claude).
   - ↗ opens a copy of the conversation: split right, left, down or up, a new tab or a new window.
   - ≡ unfolds the links found in its answers (web pages open in your default browser) and the files git sees changed in its folder.
   - 🗀 files it into a group, or a new one.
@@ -59,15 +59,15 @@ Requirements: Windows with Windows Terminal (`wt`), Claude Code, Windows PowerSh
 
 - Only folders and document types (PDF, text, images, office files…) open directly; anything else, programs and scripts included, is shown selected in Explorer, never run.
 - A session is closed only after « Yes, close » in the pane, and only if it is still the same waiting session.
-- CliDesk never writes Claude Code's own files; its own data (groups, names, folds, settings) sits in its plugin store.
+- CLIdesk never writes Claude Code's own files; its own data (groups, names, folds, settings) sits in its plugin store.
 
 ## What it reads
 
-CliDesk reads, read-only, files that Claude Code keeps under its config folder (`%USERPROFILE%\.claude` by default): the session files of running sessions (`sessions\*.json`) and the conversation history files (`projects\**\*.jsonl`). Their formats are not documented and a Claude Code update may change them: a part that cannot be read says so in the pane and the rest keeps working.
+CLIdesk reads, read-only, files that Claude Code keeps under its config folder (`%USERPROFILE%\.claude` by default): the session files of running sessions (`sessions\*.json`) and the conversation history files (`projects\**\*.jsonl`). Their formats are not documented and a Claude Code update may change them: a part that cannot be read says so in the pane and the rest keeps working.
 
 It also runs `tasklist` and Windows PowerShell (memory, opening a link, the notification), `git status` in a session's folder, `wt` to open a session, and `taskkill` when you confirm a close.
 
-Optional: if the `desktop-gauge` plugin is installed, CliDesk reads its store file (read-only) for the prompt-cache minutes.
+Optional: if the `desktop-gauge` plugin is installed, CLIdesk reads its store file (read-only) for the prompt-cache minutes.
 
 ## Develop
 
