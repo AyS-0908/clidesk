@@ -69,7 +69,7 @@ claude plugin test clidesk
 
 The three checks need no sign-in; the tests run on a mocked file system.
 
-Editor type checks only: `clidesk/tsconfig.json` extends `clidesk/.claude-plugin/types/` (git-ignored), the type files Claude Code lays there for its own build when a session loads the plugin from this folder, for example `claude --plugin-dir clidesk`. The checks above do not need them.
+Editor type checks only: `clidesk/tsconfig.json` extends `clidesk/.claude-plugin/types/` (git-ignored), type files that Claude Code writes there. The three checks above do not need them.
 
 ## Licence
 
