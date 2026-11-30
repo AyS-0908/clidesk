@@ -1,12 +1,18 @@
 # CliDesk
 
-**Claude Desktop in the CLI.**
+### Claude Desktop in the CLI.
 
-A Claude Code plugin for Windows Terminal: a pane beside your prompt listing your open Claude Code terminal sessions, with their memory, the links of their answers and the files git sees changed in their folder.
+> A Claude Code plugin for the CLI, displaying a pane inside your terminal to:
+> - view your sessions in a blink
+> - manage them: rename, assign to a group, close, see the URLs of their answers and the files changed in their folder
 
 | Your open sessions, by group | A session's links and changed files |
 |---|---|
 | ![The CliDesk pane: open Claude Code sessions in two groups and No group](docs/sessions.png) | ![The CliDesk pane: one session unfolded, with the links of its answers and the files changed in its folder](docs/session-details.png) |
+| **Assign a session to a group** | **Rename a session (in CliDesk only)** |
+| ![The Move to list under a session: its groups, No group and New group](docs/move-to-group.png) | ![The Name field under a session, with a new name typed](docs/rename.png) |
+| **Close a waiting session, after a confirmation** | **Settings** |
+| ![The close question under a session, with Yes, close and Cancel](docs/close.png) | ![The settings page: background, where a session opens, RAM line](docs/settings.png) |
 
 Windows only. Terminal only: it lists the Claude Code sessions running in a terminal, not the Claude desktop app's.
 
