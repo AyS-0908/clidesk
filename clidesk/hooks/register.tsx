@@ -1,7 +1,7 @@
 import type { EngineInterface, Register } from 'claude-code'
 
 import {
-  answerLinks, asRow, buttonText, claudeArgv, CLI_DAYS, CLI_UNFILED_MAX, folderName, launchLabel,
+  answerLinks, asRow, buttonText, claudeArgv, CLI_DAYS, CLI_UNFILED_MAX, folderName, launchLabel, launchRefusal,
   gitRows, historyMessages, isDesktopApp, isUrl, killArgv, launchArgv, launchEnv, linkKey, memoryArgv, nameOf, readNames, setName, tagIn, titlesOf,
   tabFor, VERSION, memHead, memoryRows, ramSplit, parseGaugeStore, notifyText, openFile, openUrl, parseGitStatus, parsePidFile,
   parsePids, parseProbe, projectDir, readGroups, readSettings, runningIds, sessionHead,
@@ -441,8 +441,14 @@ async function notifyEnd(st: State, $: EngineInterface) {
 // ---------- Actions ----------
 
 // A pick in the launch menu: Windows Terminal runs `claude` where chosen (claudeArgv), the argv handed
-// over as it is (no shell, never joined into one string); the toast names the choice.
-async function launchClaude($: EngineInterface, argv: string[], ok: string) {
+// over as it is (no shell, never joined into one string); the toast names the choice. A folder or a
+// session id launchRefusal refuses gives no argv: its toast, nothing run.
+async function launchClaude($: EngineInterface, choice: LaunchChoice, cwd: string, resume: { cli: string; fork?: boolean } | undefined, ok: string) {
+  const argv = claudeArgv(choice, cwd, resume)
+  if (!argv) {
+    $.ui.toast(launchRefusal(cwd, resume?.cli) ?? 'Could not open.')
+    return
+  }
   try {
     const res = await $.process.run(argv, { timeoutMs: 15_000 })
     if (res.exitCode !== 0) $.ui.toast(`Could not open (Windows Terminal answered ${res.exitCode}).`)
@@ -453,12 +459,12 @@ async function launchClaude($: EngineInterface, argv: string[], ok: string) {
 }
 
 async function openResume($: EngineInterface, r: Row, fork: boolean, choice: LaunchChoice) {
-  await launchClaude($, claudeArgv(choice, r.cwd, { cli: r.cli, fork }), `${fork ? 'A copy of the session opened' : 'Session opened'}: ${launchLabel(choice)}.`)
+  await launchClaude($, choice, r.cwd, { cli: r.cli, fork }, `${fork ? 'A copy of the session opened' : 'Session opened'}: ${launchLabel(choice)}.`)
 }
 
 // A terminal group's « + »: a new Claude (no resume) in that folder.
 async function openNew($: EngineInterface, cwd: string, choice: LaunchChoice) {
-  await launchClaude($, claudeArgv(choice, cwd), `New session started: ${launchLabel(choice)}.`)
+  await launchClaude($, choice, cwd, undefined, `New session started: ${launchLabel(choice)}.`)
 }
 
 // A URL opens in the default browser; a folder or a document in its default app; anything else is

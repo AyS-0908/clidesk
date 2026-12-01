@@ -3,7 +3,7 @@
 
 // The version shown in the pane's title « CLIDESK (version) »: the same as .claude-plugin/plugin.json
 // (bump both). A running session keeps the copy it started with; the title tells which one runs.
-export const VERSION = '1.0.1'
+export const VERSION = '1.0.2'
 
 // ---------- Sessions ----------
 
@@ -303,12 +303,24 @@ export const paletteIssues = (p: Palette): string[] => {
   return out
 }
 
+// Why a launch is refused, else undefined. Windows Terminal reads `;` as a command separator inside
+// any argument, so a folder holding one would start what follows it; a session id is letters, digits
+// and hyphens, first a letter or digit (every real one is a UUID; a leading `-` would read as a flag).
+const SAFE_ID = /^[A-Za-z0-9][A-Za-z0-9-]*$/
+export const launchRefusal = (cwd: string, cli?: string) => {
+  if (cwd.includes(';')) return 'Cannot open: the folder name holds « ; ».'
+  if (cli !== undefined && !SAFE_ID.test(cli)) return 'Cannot open: the session id is not valid.'
+  return undefined
+}
+
 // The Windows Terminal command of a choice, argument by argument (run with no shell in between):
 // `claude` in `cwd`, resuming a session (`--fork-session`: a copy, what ↗ opens) or a new one. New
 // tab is resumeCommand. `-w 0` = the most recent window, `-w new` = a new one; a split opens right / down
 // (`sp -V` / `-H`), then for left / up the new pane swaps with its neighbour. Windows Terminal reads
-// `;` as a command separator in any argument: it stands alone, after the whole `claude …` part.
+// `;` as a command separator in any argument: it stands alone, after the whole `claude …` part. No
+// argv (undefined) for a launch `launchRefusal` refuses.
 export const claudeArgv = (choice: LaunchChoice, cwd: string, resume?: { cli: string; fork?: boolean }) => {
+  if (launchRefusal(cwd, resume?.cli) !== undefined) return undefined
   const place = choice === 'tab' ? ['-w', '0', 'nt']
     : choice === 'window' ? ['-w', 'new', 'nt']
     : ['-w', '0', 'sp', choice === 'right' || choice === 'left' ? '-V' : '-H']

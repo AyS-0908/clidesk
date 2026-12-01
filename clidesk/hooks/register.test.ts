@@ -351,7 +351,7 @@ test('a URL goes to the default browser as one encoded address: a quote in the l
 
 test('the resume command opens a new Windows Terminal tab in the session folder; New tab runs the same', () => {
   expect(resumeCommand('C:\\work\\beta', 'cli-b')).toBe('wt -w 0 nt -d "C:\\work\\beta" claude --resume cli-b')
-  expect(claudeArgv('tab', 'C:\\work\\beta', { cli: 'cli-b' }).join(' ')).toBe(resumeCommand('C:\\work\\beta', 'cli-b').replace(/"/g, ''))
+  expect(claudeArgv('tab', 'C:\\work\\beta', { cli: 'cli-b' })?.join(' ')).toBe(resumeCommand('C:\\work\\beta', 'cli-b').replace(/"/g, ''))
 })
 
 // The launch menu: the exact argv of each
@@ -376,8 +376,11 @@ test('launch menu: six choices, the exact wt argv of each for resume, fork and n
     expect(claudeArgv(value, D)).toEqual(['wt', ...p.head, '-d', D, 'claude', ...p.tail])
   }
   expect(claudeArgv('left', D, { cli: 'x', fork: true })).toEqual(['wt', '-w', '0', 'sp', '-V', '-d', D, 'claude', '--resume', 'x', '--fork-session', ';', 'swap-pane', 'left'])
-  // A « ; » inside a folder stays inside its one argument; the only separator is the one added.
-  expect(claudeArgv('up', 'C:\\a;b').filter(a => a === ';').length).toBe(1)
+  // A folder holding « ; » (Windows Terminal would split there) or an unsafe session id: no argv, any choice.
+  for (const { value } of LAUNCH_CHOICES) {
+    expect(claudeArgv(value, 'C:\\a;b')).toBeUndefined()
+    expect(claudeArgv(value, D, { cli: '-p', fork: true })).toBeUndefined()
+  }
 })
 
 test('a group\'s folder = its newest session\'s by last activity; ✕ drops the group and every assignment to it', () => {
@@ -537,6 +540,61 @@ test('↗ on a session: the launch menu at once, no question; ↗ again hides it
   await $.ui.select({ plugin: PLUGIN, key: 'menu:cli:cli-x', value: 'tab' })
   expect(wt().at(-1)).toEqual(['wt', '-w', '0', 'nt', '-d', 'C:\\work\\x', 'claude', '--resume', 'cli-x', '--fork-session'])
   expect(wt().length).toBe(2)
+})
+
+// Windows Terminal splits its command line on a « ; » inside any argument: a folder or a session id
+// holding one would start what follows it. Such a launch runs nothing and says why.
+const SEMI = 'C:\\work\\x;calc'
+
+test('↗ on a session whose folder holds « ; » is refused: nothing runs, the toast says why', async ($, on) => {
+  const vfs = pc()
+  vfs.set(`${HOME}/projects/C--work-x-calc/semi.jsonl`, { text: jsonl({ id: 'semi', cwd: SEMI, entry: 'cli', title: 'semi folder' }), mtime: NOW - 60_000 })
+  const w = world(on, vfs)
+  running(w, vfs, 3232, 'semi')
+  await $.session.start({ source: 'startup', cwd: 'C:/work' } as never)
+  const ui = await mount($, w.clock)
+  await w.clock.settle()
+  await $.ui.press({ plugin: PLUGIN, key: 'open:cli:semi' })
+  expect((await ui.find({ type: 'Select', key: 'menu:cli:semi' }))?.props.options).toEqual(LAUNCH_CHOICES) // the menu as always
+  await $.ui.select({ plugin: PLUGIN, key: 'menu:cli:semi', value: 'left' })
+  expect(w.runs.filter(r => r.argv[0] === 'wt')).toEqual([])
+  expect(w.toasts.at(-1)).toBe('Cannot open: the folder name holds « ; ».')
+})
+
+test('a group\'s « + » in a folder holding « ; » is refused, with a default launch choice too: nothing runs, the toast says why', async ($, on) => {
+  const vfs = pc()
+  // « No group »'s newest session (closed: not drawn, still its « + » folder).
+  vfs.set(`${HOME}/projects/C--work-x-calc/semi.jsonl`, { text: jsonl({ id: 'semi', cwd: SEMI, entry: 'cli', title: 'semi folder' }), mtime: NOW - 60_000 })
+  const w = world(on, vfs)
+  w.store.set('settings', { launch: 'tab' }) // « Always new tab »: no menu
+  await $.session.start({ source: 'startup', cwd: 'C:/work' } as never)
+  const ui = await mount($, w.clock)
+  await w.clock.settle()
+  expect(await ui.find({ type: 'Button', key: 'plus:No group' })).toBeDefined()
+  await $.ui.press({ plugin: PLUGIN, key: 'plus:No group' })
+  expect(w.runs.filter(r => r.argv[0] === 'wt')).toEqual([])
+  expect(w.toasts.at(-1)).toBe('Cannot open: the folder name holds « ; ».')
+})
+
+test('↗ on a session whose id is not letters, digits and hyphens is refused: nothing runs, the toast says why', async ($, on) => {
+  const vfs = pc()
+  // A leading « - » (read as a flag) and a « ; »: no real session id (a UUID) has either.
+  vfs.set(`${HOME}/projects/C--work-harbor/-p.jsonl`, { text: jsonl({ id: '-p', cwd: 'C:\\work\\harbor', entry: 'cli', title: 'dash id' }), mtime: NOW - 60_000 })
+  vfs.set(`${HOME}/projects/C--work-harbor/a;calc.jsonl`, { text: jsonl({ id: 'a;calc', cwd: 'C:\\work\\harbor', entry: 'cli', title: 'semi id' }), mtime: NOW - 60_000 })
+  const w = world(on, vfs)
+  running(w, vfs, 3232, '-p')
+  running(w, vfs, 3233, 'a;calc')
+  await $.session.start({ source: 'startup', cwd: 'C:/work' } as never)
+  const ui = await mount($, w.clock)
+  await w.clock.settle()
+  for (const id of ['-p', 'a;calc']) {
+    await $.ui.press({ plugin: PLUGIN, key: `open:cli:${id}` })
+    expect(await ui.find({ type: 'Select', key: `menu:cli:${id}` })).toBeDefined()
+    await $.ui.select({ plugin: PLUGIN, key: `menu:cli:${id}`, value: 'right' })
+  }
+  expect(w.runs.filter(r => r.argv[0] === 'wt')).toEqual([])
+  expect(w.toasts.filter(t => t === 'Cannot open: the session id is not valid.').length).toBe(2)
+  expect(w.toasts.at(-1)).toBe('Cannot open: the session id is not valid.')
 })
 
 test('launch errors keep their words: Windows Terminal answering an error code, or not found', async ($, on) => {
