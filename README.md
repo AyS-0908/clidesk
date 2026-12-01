@@ -6,6 +6,8 @@
 > - view your sessions in a blink
 > - manage them: rename, assign to a group, close, see the URLs of their answers and the files changed in their folder
 
+https://github.com/user-attachments/assets/b5e3524b-a157-4500-9988-fe071673e8f7
+
 | Your open sessions, by group | A session's links and changed files |
 |---|---|
 | ![The CLIdesk pane: open Claude Code sessions in two groups and No group](docs/sessions.png) | ![The CLIdesk pane: one session unfolded, with the links of its answers and the files changed in its folder](docs/session-details.png) |
@@ -43,7 +45,7 @@ Requirements: Windows with Windows Terminal (`wt`), Claude Code, Windows PowerSh
 
 - `/clidesk` opens or closes the pane; the button « ▤ CliDesk · n » above the prompt does the same (n = open terminal sessions). `/clidesk links` or `/clidesk files` opens it with this session's links and files unfolded. `/panneau` is a second name for `/clidesk`.
 - The pane lists only the terminal sessions that are running now, in the groups you make, then « No group », then a line « Other Claude programs » with their memory. An old conversation is reopened with Claude Code's own `claude --resume`.
-- Each session shows a mark (✓ this session, ● working, ○ waiting), its title, and a grey line: model and effort (« O5.5·H », read from the end of its history file, so a new session may not show it yet), memory, prompt-cache time, last activity.
+- Each session shows a mark (✓ this session, ● working, ○ waiting), its title, and a grey line: model and effort (« O5.5·H », read from the end of its history file, so a session may not show it), memory, prompt-cache time, last activity.
 - Per session:
   - ✎ gives it a name shown in CLIdesk only (Claude's own `/rename` renames it in Claude).
   - ↗ opens a copy of the conversation: split right, left, down or up, a new tab or a new window.
