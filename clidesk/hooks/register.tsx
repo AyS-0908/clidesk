@@ -491,10 +491,17 @@ async function openLink($: EngineInterface, link: string) {
   }
 }
 
-async function saveGroups(st: State, $: EngineInterface, g: CliGroups) {
-  st.data.groups = g
+// 🗀 and a group's ✕: the gesture is applied to the groups read again from the store, so a group change
+// another pane saved meanwhile is kept (as `saveName`); unreadable, this pane's copy is the base. A
+// failed save keeps the change for this pane only.
+async function saveGroups(st: State, $: EngineInterface, change: (groups: CliGroups) => CliGroups) {
+  let base = st.data.groups
   try {
-    await $.store.set('groups', g)
+    base = readGroups(await $.store.get('groups'))
+  } catch { /* this pane's copy */ }
+  st.data.groups = change(base)
+  try {
+    await $.store.set('groups', st.data.groups)
   } catch {
     $.ui.toast('Group not saved.')
   }
@@ -732,7 +739,7 @@ export const register: Register = on => {
       openResume: (r, fork, choice) => openResume($, r, fork, choice),
       openNew: (cwd, choice) => openNew($, cwd, choice),
       openLink: link => openLink($, link),
-      saveGroups: g => saveGroups(st, $, g),
+      saveGroups: change => saveGroups(st, $, change),
       saveName: (id, text) => saveName(st, $, id, text),
       toggleDetails: r => toggleDetails(st, $, r),
       saveSetting: patch => saveSetting(st, $, patch),

@@ -751,6 +751,45 @@ test('🗀 files a session: « Move to… » lists the groups, No group and « +
   expect(await all(ui)).toContain('▾ G\n(2)')
 })
 
+test('Move keeps a filing saved meanwhile in another pane', async ($, on) => {
+  const { store, clock } = world(on, pc())
+  store.set('groups', { names: ['G', 'H'], assign: {} })
+  await $.session.start({ source: 'startup', cwd: 'C:/work' } as never)
+  await mount($, clock)
+  store.set('groups', { names: ['G', 'H'], assign: { 'cli-x': 'H' } }) // another pane, after this one's last read
+
+  await $.ui.press({ plugin: PLUGIN, key: 'file:cli:cli-1' })
+  await $.ui.select({ plugin: PLUGIN, key: 'move:cli-1', value: 'G' })
+
+  expect(store.get('groups')).toEqual({ names: ['G', 'H'], assign: { 'cli-x': 'H', 'cli-1': 'G' } })
+})
+
+test('+ New group keeps a group made meanwhile in another pane', async ($, on) => {
+  const { store, clock } = world(on, pc())
+  store.set('groups', { names: ['G'], assign: {} })
+  await $.session.start({ source: 'startup', cwd: 'C:/work' } as never)
+  await mount($, clock)
+  await $.ui.press({ plugin: PLUGIN, key: 'file:cli:cli-1' })
+  await $.ui.select({ plugin: PLUGIN, key: 'move:cli-1', value: ' new' })
+  store.set('groups', { names: ['G', 'Other'], assign: { 'cli-x': 'Other' } }) // another pane, while the name is typed
+
+  await $.ui.input({ plugin: PLUGIN, key: 'new-group', text: 'New' })
+
+  expect(store.get('groups')).toEqual({ names: ['G', 'Other', 'New'], assign: { 'cli-x': 'Other', 'cli-1': 'New' } })
+})
+
+test('✕ Delete group keeps a move saved meanwhile in another pane', async ($, on) => {
+  const { store, clock } = world(on, pc())
+  store.set('groups', { names: ['Empty', 'Keep'], assign: { 'old-x': 'Empty', 'cli-1': 'Keep' } })
+  await $.session.start({ source: 'startup', cwd: 'C:/work' } as never)
+  await mount($, clock)
+  store.set('groups', { names: ['Empty', 'Keep'], assign: { 'old-x': 'Empty', 'cli-1': 'Keep', 'cli-x': 'Keep' } }) // another pane
+
+  await $.ui.press({ plugin: PLUGIN, key: 'delgroup:Empty' })
+
+  expect(store.get('groups')).toEqual({ names: ['Keep'], assign: { 'cli-1': 'Keep', 'cli-x': 'Keep' } })
+})
+
 // ---------- Group actions ----------
 
 const LONG_GROUP = 'Un groupe au nom vraiment très long pour la largeur du panneau'

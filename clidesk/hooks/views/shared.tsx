@@ -126,7 +126,7 @@ export type Ctx = {
   openResume: (r: Row, fork: boolean, choice: LaunchChoice) => Promise<void>
   openNew: (cwd: string, choice: LaunchChoice) => Promise<void>
   openLink: (link: string) => Promise<void>
-  saveGroups: (g: CliGroups) => Promise<void>
+  saveGroups: (change: (groups: CliGroups) => CliGroups) => Promise<void>
   saveName: (id: string, text: string) => Promise<void>
   toggleDetails: (r: Row) => void
   saveSetting: (patch: Partial<Settings>) => Promise<void>
@@ -326,7 +326,7 @@ export function pieces(c: Ctx, $: EngineInterface) {
             return undefined
           }
           close()
-          return saveGroups(moveTo(st.data.groups, cli, v))
+          return saveGroups(groups => moveTo(groups, cli, v))
         }} />
       </Box>,
     ]
@@ -337,7 +337,7 @@ export function pieces(c: Ctx, $: EngineInterface) {
             const n = name.trim().slice(0, 40)
             if (!n) return undefined
             close()
-            return saveGroups(moveTo(addGroup(st.data.groups, n), cli, n))
+            return saveGroups(groups => moveTo(addGroup(groups, n), cli, n))
           }} />
         </Box>,
       )

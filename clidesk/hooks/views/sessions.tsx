@@ -84,7 +84,7 @@ export function sessionsView(c: Ctx, $: EngineInterface): unknown[] {
     const groupAct = folder ? tip(`plus:${g.name}`, 'New session here', (
       <Button key={`plus:${g.name}`} plain dimColor label="New session" onPress={() => (st.settings.launch === 'ask' ? toggleMenu(menuId) : openNew(folder, st.settings.launch))}>{glyph('+')}</Button>
     )) : !isNone && st.data.cliListed && g.rows.length === 0 && more.length === 0 ? tip(`delgroup:${g.name}`, 'Delete group', (
-      <Button key={`delgroup:${g.name}`} plain label="Delete group" onPress={() => saveGroups(deleteGroup(st.data.groups, g.name))}>{glyph('✕', RED)}</Button>
+      <Button key={`delgroup:${g.name}`} plain label="Delete group" onPress={() => saveGroups(groups => deleteGroup(groups, g.name))}>{glyph('✕', RED)}</Button>
     )) : undefined
     parts.push(fold(id, g.name, `(${n})`, { right: groupAct, rightCols: groupAct ? 2 : 0 }))
     if (folder && st.view.menu === menuId) parts.push(menu(menuId, 'New session in… ', 2, choice => openNew(folder, choice)))
