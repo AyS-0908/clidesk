@@ -2,7 +2,7 @@ import type { EngineInterface, Register } from 'claude-code'
 
 import {
   answerLinks, asRow, buttonText, claudeArgv, CLI_DAYS, CLI_UNFILED_MAX, folderName, launchLabel, launchRefusal,
-  gitRows, historyMessages, isDesktopApp, isUrl, killArgv, launchArgv, launchEnv, linkKey, memoryArgv, nameOf, readNames, setName, tagIn, titlesOf,
+  gitRows, historyMessages, isDesktopApp, isUrl, killArgv, launchArgv, launchEnv, linkKey, memoryArgv, nameOf, readNames, readNotes, setName, setNote, tagOf, tagParts, titlesOf,
   tabFor, VERSION, memHead, memoryRows, ramSplit, parseGaugeStore, notifyText, openFile, openUrl, parseGitStatus, parsePidFile,
   parsePids, parseProbe, projectDir, readGroups, readSettings, runningIds, sessionHead,
   shouldNotify, stillClosable, toastArgv, toastEnv, winPath,
@@ -30,6 +30,8 @@ const HEAD = 16 * 1024
 const TAIL = 64 * 1024
 // A session's links come from the last LINKS_TAIL bytes of its history file (often 1.4-4.9 MB).
 const LINKS_TAIL = 1024 * 1024
+// Its model·effort tag is read back from the end at most TAG_BACK bytes (readTag).
+const TAG_BACK = 1024 * 1024
 const DAY = 86_400_000
 
 // ---------- Reading (read-only) ----------
@@ -48,16 +50,34 @@ async function readCached<T>(st: State, $: EngineInterface, path: string, stamp:
 // else none. Read from the end of the file; when the end holds no user title and the file is
 // longer, its start too: a user title there still wins over Claude's (later) one. The one title
 // reader of every terminal session: rows (loadCli), memory rows and the notification (cliTitle).
-// The same tail gives its model·effort tag (tagIn; no other read). Cached by the callers under
-// `<path>#title`, title and tag together.
+// The same tail starts its model·effort tag (readTag). Cached by the callers under `<path>#title`,
+// title and tag together: one reading per change of the file.
 type TitleRead = { title?: string; tag?: string }
 async function readTitle($: EngineInterface, path: string, size: number): Promise<TitleRead> {
   const text = await $.fs.read(path, { offset: Math.max(0, size - TAIL), length: TAIL })
   const tail = titlesOf(text)
-  const tag = tagIn(text)
+  const tag = await readTag($, path, size, text)
   if (tail.custom || size <= TAIL) return { title: tail.custom ?? tail.ai, tag }
   const head = titlesOf(await $.fs.read(path, { offset: 0, length: TAIL }))
   return { title: head.custom ?? tail.ai ?? head.ai, tag }
+}
+
+// The tag (tagParts, lib.ts): from the tail already read, then, while its model or its effort is
+// missing, the TAIL bytes before, joined in front of the text read so far (a record cut between two
+// steps still matches), until both are found, TAG_BACK bytes from the end, or the file's start. A young
+// session's request sits before one large record (about 160 KB), beyond the tail.
+async function readTag($: EngineInterface, path: string, size: number, tail: string) {
+  let text = tail
+  let start = Math.max(0, size - TAIL)
+  const stop = Math.max(0, size - TAG_BACK)
+  let parts = tagParts(text)
+  while ((!parts.model || !parts.effort) && start > stop) {
+    const from = Math.max(stop, start - TAIL)
+    text = (await $.fs.read(path, { offset: from, length: start - from })) + text
+    start = from
+    parts = tagParts(text)
+  }
+  return tagOf(parts.model, parts.effort)
 }
 
 // Interactive terminal sessions of the last CLI_DAYS days, newest first: every one the user filed,
@@ -118,12 +138,15 @@ async function loadCli(st: State, $: EngineInterface, config: string, now: numbe
 
 // Sessions open right now: each running Claude Code writes ~/.claude/sessions/<pid>.json (its
 // session id and, for Desktop, the Desktop session id); only files of a live claude.exe count.
+// `tasklist` failing or answering an error code is a failed reading, never « nothing runs ».
 async function livePids($: EngineInterface): Promise<Set<number>> {
   const r = await $.process.run(['tasklist', '/FO', 'CSV', '/NH', '/FI', 'IMAGENAME eq claude.exe'], { timeoutMs: 15_000 })
+  if (r.exitCode !== 0) throw new Error(`tasklist answered ${r.exitCode}`)
   return parsePids(r.stdout)
 }
 
-// The pid files of live claude.exe processes: texts (for the running ids) and parsed.
+// The pid files of live claude.exe processes: texts (for the running ids) and parsed. `isCut`: one of
+// them does not parse (an unknown shape), so the open sessions cannot be told from these files.
 async function loadLive($: EngineInterface, config: string, live: Set<number>) {
   const texts: string[] = []
   for (const f of await $.fs.list(`${config}/sessions`)) {
@@ -132,8 +155,16 @@ async function loadLive($: EngineInterface, config: string, live: Set<number>) {
       texts.push(await $.fs.read(`${config}/sessions/${f.name}`))
     } catch { /* gone meanwhile */ }
   }
-  const files = texts.map(parsePidFile).filter((f): f is PidFile => f !== undefined && live.has(f.pid))
-  return { texts, files }
+  const parsed = texts.map(parsePidFile)
+  const files = parsed.filter((f): f is PidFile => f !== undefined && live.has(f.pid))
+  return { texts, files, isCut: parsed.includes(undefined) }
+}
+
+// The open sessions are known while the pid files last read all parse and at least one of the two
+// readings (tasklist, the memory probe) last answered: either alone is enough, so one failing never
+// undoes the other.
+function setKnown(st: State) {
+  st.live.isKnown = !st.live.isCut && (st.live.list === 'ok' || st.live.probe === 'ok')
 }
 
 // Live sessions, read at most every RUNNING_MS: the pane's « ouverte » check and the button's count
@@ -144,14 +175,16 @@ async function refreshLive(st: State, $: EngineInterface, force = false) {
   st.live.at = now
   try {
     const live = await livePids($)
-    const { texts, files } = await loadLive($, await configDir($), live)
+    const { texts, files, isCut } = await loadLive($, await configDir($), live)
     st.data.running = runningIds(texts, live)
     st.data.runningAt = now
     st.live.files = files
-    st.live.isKnown = true
+    st.live.isCut = isCut
+    st.live.list = 'ok'
   } catch {
-    st.live.isKnown = false // the button's count left out rather than guessed
+    st.live.list = 'error'
   }
+  setKnown(st) // unknown: the button's count left out rather than guessed
 }
 
 async function configDir($: EngineInterface) {
@@ -167,6 +200,10 @@ async function refresh(st: State, $: EngineInterface) {
     const now = await $.clock.now()
     try {
       st.data.groups = readGroups(await $.store.get('groups'))
+    } catch { /* keep the last one */ }
+    // The notes too (a note saved in another pane shows here); an open note field keeps its draft.
+    try {
+      st.data.notes = readNotes(await $.store.get('notes'))
     } catch { /* keep the last one */ }
     if (!st.view.isViewRead) {
       st.view.isViewRead = true
@@ -190,6 +227,7 @@ async function refresh(st: State, $: EngineInterface) {
   } finally {
     st.busy = false
     $.ui.invalidate('ui.render')
+    void keysCheck(st, $)
   }
 }
 
@@ -347,7 +385,7 @@ async function refreshMemory(st: State, $: EngineInterface, force = false) {
   try {
     const config = await configDir($)
     const probe = await probeMemory($)
-    const { files } = await loadLive($, config, new Set(probe.procs.filter(p => !isDesktopApp(p.path)).map(p => p.pid)))
+    const { files, isCut } = await loadLive($, config, new Set(probe.procs.filter(p => !isDesktopApp(p.path)).map(p => p.pid)))
     const m = memoryRows(probe, files, st.live.selfId, await titleSources(st, $, config, files))
     const split = ramSplit(probe, files)
     st.mem.rows = m.rows
@@ -357,19 +395,25 @@ async function refreshMemory(st: State, $: EngineInterface, force = false) {
     st.mem.cache = await gaugeCache($, config)
     st.mem.state = 'ok'
     st.live.files = files
-    st.live.isKnown = true
+    st.live.isCut = isCut
+    st.live.probe = 'ok'
     st.live.at = now
   } catch {
     st.mem.state = 'error'
+    st.live.probe = 'error'
   } finally {
+    setKnown(st)
     st.mem.busy = false
+    st.mem.answers++
     redraw($)
+    void keysCheck(st, $)
   }
 }
 
 // « Yes, close »: read the pid file again and the process list again; only a resting session,
-// the same pid and session as shown, never this one, never a process of the Desktop app.
-async function closeSession(st: State, $: EngineInterface, row: MemRow) {
+// the same pid and session as shown, never this one, never a process of the Desktop app. `title`: the
+// title its row shows (the question's), named in the toast.
+async function closeSession(st: State, $: EngineInterface, row: MemRow, title: string) {
   if (st.mem.closing) return
   st.mem.closing = true
   redraw($)
@@ -387,7 +431,7 @@ async function closeSession(st: State, $: EngineInterface, row: MemRow) {
       return
     }
     const r = await $.process.run(killArgv(row.pid as number), { timeoutMs: 20_000 })
-    if (r.exitCode === 0) $.ui.toast(`“${nameOf(st.data.names, row.host ?? row.sessionId) ?? row.title}” closed.`)
+    if (r.exitCode === 0) $.ui.toast(`“${title}” closed.`)
     else $.ui.toast(`Could not close: ${(r.stderr || r.stdout).trim().split('\n')[0] || `code ${r.exitCode}`}`)
   } catch (err) {
     $.ui.toast(`Could not close: ${err instanceof Error ? err.message : String(err)}`)
@@ -518,18 +562,70 @@ async function saveGroups(st: State, $: EngineInterface, change: (groups: CliGro
 // written); an empty text removes it. The store is read again first, so a name another session gave
 // meanwhile is kept; unreadable, this pane's copy is the base. A failed save keeps the
 // name for this pane only.
-async function saveName(st: State, $: EngineInterface, id: string, text: string) {
-  let base = st.data.names
-  try {
-    base = readNames(await $.store.get('names'))
-  } catch { /* this pane's copy */ }
-  st.data.names = setName(base, id, text)
-  try {
-    await $.store.set('names', st.data.names)
-  } catch {
-    $.ui.toast('Name not saved.')
+// The saves of this pane run one after the other (a field opened meanwhile reads the store after them).
+function saveName(st: State, $: EngineInterface, id: string, text: string) {
+  const run = async () => {
+    let base = st.data.names
+    try {
+      base = readNames(await $.store.get('names'))
+    } catch { /* this pane's copy */ }
+    st.data.names = setName(base, id, text)
+    try {
+      await $.store.set('names', st.data.names)
+    } catch {
+      $.ui.toast('Name not saved.')
+    }
+    $.ui.invalidate('ui.render')
   }
-  $.ui.invalidate('ui.render')
+  st.nameSaves = st.nameSaves.then(run).catch(() => undefined)
+  return st.nameSaves
+}
+
+// The text ✎'s and 🗉's fields open with: the name or note saved in the store (one given or saved in
+// another pane since this pane read them included), read once this pane's own saves landed; unreadable,
+// this pane's copy (as `saveName`).
+async function storedName(st: State, $: EngineInterface, id: string) {
+  await st.nameSaves
+  try {
+    return nameOf(readNames(await $.store.get('names')), id) ?? ''
+  } catch {
+    return nameOf(st.data.names, id) ?? ''
+  }
+}
+
+async function storedNote(st: State, $: EngineInterface, id: string) {
+  await st.noteSaves
+  try {
+    return readNotes(await $.store.get('notes'))[id] ?? ''
+  } catch {
+    return st.data.notes[id] ?? ''
+  }
+}
+
+// 🗉: each change of a note is saved as typed (store « notes », CliDesk only: no Claude or Desktop file
+// is written); a blank text deletes it. Each save reads the store again first and changes only this
+// session's note in it, so a note another session saved meanwhile is kept (as `saveName`); unreadable,
+// this pane's copy is the base. The saves of this pane run one after the other, so an older text never
+// lands after a newer one. A failed save says so once (until one succeeds); the text stays in the
+// field and in this pane's copy.
+function saveNote(st: State, $: EngineInterface, id: string, text: string) {
+  const run = async () => {
+    let base = st.data.notes
+    try {
+      base = readNotes(await $.store.get('notes'))
+    } catch { /* this pane's copy */ }
+    st.data.notes = setNote(base, id, text)
+    try {
+      await $.store.set('notes', st.data.notes)
+      st.noteFailed = false
+    } catch {
+      if (!st.noteFailed) $.ui.toast('Note not saved.')
+      st.noteFailed = true
+    }
+    $.ui.invalidate('ui.render')
+  }
+  st.noteSaves = st.noteSaves.then(run).catch(() => undefined)
+  return st.noteSaves
 }
 
 // ⚙'s settings (store « settings », shared by every session): read once, before the pane's first
@@ -561,9 +657,70 @@ async function saveSetting(st: State, $: EngineInterface, patch: Partial<Setting
   $.ui.invalidate('ui.render')
 }
 
-// The pane, opened (or, open, opened again: one per id) with the background of this pane's palette.
-async function openPane(st: State, $: EngineInterface) {
-  return $.ui.open({ id: PANE, title: 'CliDesk', closeOnEscape: true, backgroundColor: PALETTES[st.settings.background].PAPER })
+// The pane, opened (or, open, opened again: one per id) with the background of this pane's palette;
+// `focus`: asking for the keyboard too (granted only while Claude's prompt holds it, empty).
+async function openPane(st: State, $: EngineInterface, focus = false) {
+  return $.ui.open({ id: PANE, title: 'CliDesk', closeOnEscape: true, backgroundColor: PALETTES[st.settings.background].PAPER, ...(focus ? { focus: true as const } : {}) })
+}
+
+// An element drawn on a press (✎'s Name field, 🗉's Note field, « + New group… »'s field, ✕'s Cancel)
+// takes the keyboard, so what is typed never reaches Claude's prompt: asked of the pane (the engine
+// waits for the drawing that brings it); a pane not holding the keys (a click on a symbol does not give
+// them) is opened again asking for them, then the element asked again; refused twice and the pane still
+// without the keys (text in Claude's prompt, a dialog): a field shows the line under it until a change
+// reaches it or it closes; a button (`button`, its label) gets a toast. Each refusal is written to the
+// debug log.
+async function focusOn(st: State, $: EngineInterface, key: string, button?: string) {
+  const ask = async () => {
+    const r = await $.ui.focus({ requestId: PANE, key }).catch((err: unknown) => ({ deny: err instanceof Error ? err.message : String(err) }))
+    if (r.deny !== undefined) $.ui.log(`ui.focus ${PANE} ${key} refused: ${r.deny}`, { to: 'debug' })
+    return r.deny === undefined
+  }
+  // Held by the pane: no line for this field.
+  const held = () => {
+    if (st.view.asked !== key || !st.view.away) return
+    st.view.away = false
+    redraw($)
+  }
+  try {
+    if (await ask()) return held()
+    await openPane(st, $, true)
+    if (await ask()) return held()
+    // The pane opened again holding the keys: the element's own autoFocus took them first.
+    if ((await $.ui.panes()).some(p => p.id === PANE && p.isFocused)) return held()
+  } catch { /* said below */ }
+  if (button !== undefined) {
+    $.ui.toast(`Click “${button}” to use it: typing goes to Claude.`)
+    return
+  }
+  if (st.view.asked !== key) return // another field opened meanwhile
+  st.view.away = true
+  redraw($)
+}
+
+// The fields open now (their keys), drawn or about to be.
+function openFields(st: State) {
+  const v = st.view
+  return [v.naming !== undefined ? v.nameKey : undefined, v.noting !== undefined ? v.noteKey : undefined, v.groupKey].filter((k): k is string => k !== undefined)
+}
+
+// After a refresh's redraw while a field is open: the pane not holding the keyboard (Claude's prompt
+// clicked, a dialog, a row added above the field) → the line under the field (the one last asked for,
+// else the first open). The keyboard is never asked for here: the person may be typing to Claude on
+// purpose.
+async function keysCheck(st: State, $: EngineInterface) {
+  if (openFields(st).length === 0) return
+  try {
+    if ((await $.ui.panes()).some(p => p.id === PANE && p.isFocused)) return
+  } catch {
+    return
+  }
+  const open = openFields(st)
+  const key = open.find(k => k === st.view.asked) ?? open[0]
+  if (key === undefined || (st.view.away && st.view.asked === key)) return
+  st.view.asked = key
+  st.view.away = true
+  redraw($)
 }
 
 // A background picked: saved, then the pane opened again with it (« each open sets it anew »; a press
@@ -592,6 +749,7 @@ function startSessionTimer(st: State, $: EngineInterface) {
   st.session = $.clock.every(REFRESH_MS, async () => {
     await refreshLive(st, $)
     redraw($)
+    void keysCheck(st, $)
   })
   void refreshLive(st, $).then(() => redraw($))
 }
@@ -610,8 +768,13 @@ async function togglePane(st: State, $: EngineInterface, args: string): Promise<
     redraw($)
     return 'CliDesk closed.'
   }
-  // A new pane opens on the list; links / files switch an open one back to it.
-  if (!isOpen) st.view.settings = false
+  // A new pane opens on the list, its groups sorted afresh once a memory read answered (forced: one
+  // may have run less than 5 s ago); links / files switch an open one back to it.
+  if (!isOpen) {
+    st.view.settings = false
+    st.order.clear()
+    st.orderFrom = st.mem.answers
+  }
   if (pick === 'links' || pick === 'files') {
     st.view.settings = false
     st.view.details = selfKey(st)
@@ -624,7 +787,7 @@ async function togglePane(st: State, $: EngineInterface, args: string): Promise<
   st.isPaneOpen = opened.isPlaced
   startTimer(st, $)
   void refresh(st, $)
-  void refreshMemory(st, $)
+  void refreshMemory(st, $, !isOpen)
   refreshDetails(st, $)
   redraw($)
   const note = pick === 'unknown' ? ` Unknown word “${args.trim()}”: /clidesk links, files or sessions.` : ''
@@ -678,9 +841,16 @@ export const register: Register = on => {
       st.timer = undefined
       st.isPaneOpen = false
       st.view.moving = undefined
-      st.view.creating = false
+      st.view.groupKey = undefined
       st.view.kill = undefined
       st.view.naming = undefined
+      st.view.nameKey = undefined
+      st.view.draft = undefined
+      st.view.noting = undefined
+      st.view.noteKey = undefined
+      st.view.noteDraft = undefined
+      st.view.frozen = undefined
+      st.view.away = false
       st.view.menu = undefined
       st.view.settings = false
       redraw($)
@@ -741,23 +911,34 @@ export const register: Register = on => {
     // ---- The actions stay here, handed to the views as closures over `$` ----
     const c: Ctx = {
       ui, st, cols, now, pal,
-      closeSession: m => closeSession(st, $, m),
+      closeSession: (m, title) => closeSession(st, $, m, title),
       openResume: (r, fork, choice) => openResume($, r, fork, choice),
       openNew: (cwd, choice) => openNew($, cwd, choice),
       openLink: link => openLink($, link),
       saveGroups: change => saveGroups(st, $, change),
       saveName: (id, text) => saveName(st, $, id, text),
+      saveNote: (id, text) => saveNote(st, $, id, text),
+      storedName: id => storedName(st, $, id),
+      storedNote: id => storedNote(st, $, id),
       toggleDetails: r => toggleDetails(st, $, r),
       saveSetting: patch => saveSetting(st, $, patch),
       pickBackground: bg => pickBackground(st, $, bg),
+      focus: (key, button) => focusOn(st, $, key, button),
     }
 
-    // ---- Head: title and ⚙, memory (unless hidden), a blank line ----
+    // ---- Head: title and ⚙, memory (unless hidden), a source not read (its line), a blank line ----
     const mm = st.mem
     const memLine = st.settings.ram === 'hidden' ? null
       : mm.state === 'loading' ? <Text key="m-wait" color={MUTE}>Measuring memory…</Text>
       : mm.state === 'error' && mm.rows.length === 0 ? <Text key="m-err" color={WARN}>Memory unavailable</Text>
       : <Text key="m-head" color={INK} wrap="wrap">{memHead(mm.desktop, mm.terminal, mm.free)}{mm.state === 'error' ? <Text color={WARN}>{' (last reading)'}</Text> : null}</Text>
+    // A source of the list that could not be read says so on its own line, whatever the RAM setting: the
+    // open sessions (after a failed reading only: before both readings answered the pane is loading; every
+    // session read then stays listed), the projects folder (the sessions the live readings know stay listed).
+    const lv = st.live
+    const liveLine = !lv.isKnown && (lv.isCut || (lv.list !== 'loading' && lv.probe !== 'loading'))
+      ? <Text key="live-err" color={WARN}>Open sessions unknown</Text> : null
+    const cliLine = st.data.loaded && !st.data.cliListed ? <Text key="cli-err" color={WARN}>Session histories unavailable</Text> : null
     // Title « CLIDESK (version) » in orange, bold but the version; no resize hint beside it (the guide
     // says it). ⚙ at its right end swaps the list for the settings page and back: pale at rest like ✎ ↗ ≡, dark
     // while the page shows; its label on the title's own row (no row above it in the pane). A grey rule
@@ -777,6 +958,8 @@ export const register: Register = on => {
           {gear as never}
         </Box>
         {memLine}
+        {liveLine}
+        {cliLine}
         <Text key="rule" color={MUTE}>{'─'.repeat(cols)}</Text>
       </Box>
     )

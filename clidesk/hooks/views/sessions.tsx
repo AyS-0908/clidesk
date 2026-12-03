@@ -1,6 +1,6 @@
 import type { EngineInterface } from 'claude-code'
 
-import { asRow, bytesText, cliGroups, deleteGroup, folderName, groupFolder, memOf, NO_GROUP, openOrder } from '../lib'
+import { asRow, bytesText, cliGroups, deleteGroup, folderName, groupFolder, keepOrder, memOf, NO_GROUP, openOrder } from '../lib'
 import type { MemRow, Row } from '../lib'
 import { isUnfolded, pieces } from './shared'
 import type { Ctx } from './shared'
@@ -11,8 +11,9 @@ import type { Ctx } from './shared'
 export function sessionsView(c: Ctx, $: EngineInterface): unknown[] {
   const { ui: { Button, Box, Text }, st, saveGroups, openNew } = c
   const { MUTE, RED } = c.pal
-  const { fold, titleOf, cacheOf, block, row, menu, toggleMenu, isListedRow, tip, glyph } = pieces(c, $)
+  const { fold, titleOf, cacheOf, block, row, menu, toggleMenu, isListedRow, tip, glyph, held } = pieces(c, $)
   const parts: unknown[] = []
+  st.symbols.clear() // this drawing records its own
   if (!st.data.loaded) parts.push(<Text key="loading" color={MUTE}>Reading sessions…</Text>)
   const names = st.data.groups.names
   // Terminal sessions only: a Desktop-hosted engine is left to the Desktop app. An open session
@@ -37,6 +38,17 @@ export function sessionsView(c: Ctx, $: EngineInterface): unknown[] {
     }
   }
   const { groups } = cliGroups([...st.data.cli, ...extra], st.data.groups)
+  // While the pane is open a list keeps the order of its first drawing once the live sessions are known
+  // and a memory read answered after the pane opened (before that, sorted at each drawing): a session
+  // still listed keeps its place, a new one (or one filed into the group) goes to its end, an ended one
+  // drops out; `st.order` is cleared when the pane opens again.
+  const isHeld = st.live.isKnown && st.data.loaded && st.mem.answers > st.orderFrom
+  function hold<T>(id: string, list: readonly T[], keyOf: (x: T) => string): T[] {
+    if (!isHeld) return [...list]
+    const keys = keepOrder(st.order.get(id), list.map(keyOf))
+    st.order.set(id, keys)
+    return keys.map(k => list.find(x => keyOf(x) === k) as T)
+  }
   // A group's listed sessions (open ones, or every one while that is not known): open first (working,
   // then the warmest cache), then the newest.
   const arrange = (rows: readonly Row[]) => {
@@ -65,26 +77,33 @@ export function sessionsView(c: Ctx, $: EngineInterface): unknown[] {
   }
 
   // The user's groups, then « No group », each listing its open sessions only (while the reads have
-  // not answered, every one). A group holding sessions but none listed is not drawn;
-  // one holding none is (sessions were moved out; ✕ deletes it). A group's « + » reads ALL
-  // its sessions (in its newest one's folder); ✕ only on a group holding no session at all, listed or
-  // not (one press would unfile them). `(n)` = the sessions drawn.
+  // not answered, every one). « No group » listing none is not drawn; a user group listing none is,
+  // « (0) » (its sessions closed, or moved out). A group's « + » reads ALL its sessions (in its newest
+  // one's folder); `(n)` = the sessions drawn.
   for (const g of groups) {
-    const rows = arrange(g.rows)
-    const more = bareOf.get(g.name) ?? []
+    const rows = hold(`c:${g.name}`, arrange(g.rows), r => r.key)
+    const more = hold(`b:${g.name}`, bareOf.get(g.name) ?? [], x => x.key)
     const isNone = g.name === NO_GROUP
     const n = rows.length + more.length
-    if (n === 0 && (isNone || g.rows.length > 0)) continue
+    if (n === 0 && isNone) continue
     const id = `c:${g.name}`
-    // « + » (a new Claude, the launch menu; with a default launch choice, there at once) in the folder
-    // of the group's newest session (none when that one has no folder); ✕ on a user group holding none once the projects folder was listed (deleted
-    // at once: nothing is lost; unread, every group would look empty). Never both.
-    const folder = groupFolder(g.rows)
+    // ✕ on a user group listing no session, once the projects folder was listed, the memory read
+    // answered and the open sessions are known (the list's own judgment, isListed): deleted at once,
+    // its sessions back to « No group » (unread, every group would look empty; unknown, every session
+    // read is listed, so a group holding sessions draws them; a session with no history yet is drawn
+    // from its memory row only). « + » (a
+    // new Claude, the launch menu; with a default launch choice, there at once) on a group listing a
+    // session, in the folder of its newest one (none when that one has no folder). Never both.
+    // While a field is open both are held as drawn when it opened: a held « + » opens in the folder it
+    // showed; a held ✕ deletes only a group that still lists no session (else a toast, nothing deleted).
+    const isEmpty = !isNone && n === 0 && st.data.cliListed && st.mem.state === 'ok' && st.live.isKnown
+    const live = n > 0 ? groupFolder(g.rows) : undefined
+    const { folder, del } = held(`g:${g.name}`, isEmpty ? { del: true } : live ? { folder: live } : {})
     const menuId = `group:${g.name}`
     const groupAct = folder ? tip(`plus:${g.name}`, 'New session here', (
       <Button key={`plus:${g.name}`} plain dimColor label="New session" onPress={() => (st.settings.launch === 'ask' ? toggleMenu(menuId) : openNew(folder, st.settings.launch))}>{glyph('+')}</Button>
-    )) : !isNone && st.data.cliListed && g.rows.length === 0 && more.length === 0 ? tip(`delgroup:${g.name}`, 'Delete group', (
-      <Button key={`delgroup:${g.name}`} plain label="Delete group" onPress={() => saveGroups(groups => deleteGroup(groups, g.name))}>{glyph('✕', RED)}</Button>
+    )) : del ? tip(`delgroup:${g.name}`, 'Delete group', (
+      <Button key={`delgroup:${g.name}`} plain label="Delete group" onPress={() => (isEmpty ? saveGroups(groups => deleteGroup(groups, g.name)) : $.ui.toast('The group changed: nothing was deleted.'))}>{glyph('✕', RED)}</Button>
     )) : undefined
     parts.push(fold(id, g.name, `(${n})`, { right: groupAct, rightCols: groupAct ? 2 : 0 }))
     if (folder && st.view.menu === menuId) parts.push(menu(menuId, 'New session in… ', 2, choice => openNew(folder, choice)))

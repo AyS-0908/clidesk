@@ -3,7 +3,7 @@
 
 // The version shown in the pane's title « CLIDESK (version) »: the same as .claude-plugin/plugin.json
 // (bump both). A running session keeps the copy it started with; the title tells which one runs.
-export const VERSION = '1.0.2'
+export const VERSION = '1.0.10'
 
 // ---------- Sessions ----------
 
@@ -71,15 +71,20 @@ export const tagOf = (model: string | undefined, effort: string | undefined) => 
   return e ? `${m}·${e}` : m
 }
 
-// A terminal session's tag, read off its history file's tail (the one readTitle reads): the last
-// `"model"` whose value makes a tag (an error's `<synthetic>` line comes after the real ones), and the
-// last `output_config` effort. Read by pattern: a line cut by the partial read still counts, and a
-// quoted text holding these words is escaped (`\"model\"`), so never taken.
-export const tagIn = (text: string) => {
+// A terminal session's tag, read off the end of its history file (readTitle reads back until both
+// parts are found): the last `"model"` whose value makes a tag (an error's `<synthetic>` line comes
+// after the real ones), and the last `output_config` effort, each on its own. Read by pattern: a line
+// cut by the partial read still counts, and a quoted text holding these words is escaped
+// (`\"model\"`), so never taken.
+export const tagParts = (text: string) => {
   let model: string | undefined
   let effort: string | undefined
   for (const m of text.matchAll(/"model":"([^"\\]*)"/g)) if (modelTag(m[1])) model = m[1]
   for (const m of text.matchAll(/"output_config":\{[^{}]*?"effort":"([^"\\]*)"/g)) effort = m[1]
+  return { model, effort }
+}
+export const tagIn = (text: string) => {
+  const { model, effort } = tagParts(text)
   return tagOf(model, effort)
 }
 
@@ -149,8 +154,8 @@ export const moveTo = (g: CliGroups, cli: string, name: string): CliGroups => {
   return { names: g.names, assign }
 }
 
-// ✕ on a user group that lists no session: its name and every assignment to it go (sessions
-// older than CLI_DAYS filed in it included: they return to « No group »).
+// ✕ on a user group that lists no session: its name and every assignment to it go (its closed
+// sessions and those older than CLI_DAYS included: they return to « No group »).
 export const deleteGroup = (g: CliGroups, name: string): CliGroups => ({
   names: g.names.filter(n => n !== name),
   assign: Object.fromEntries(Object.entries(g.assign).filter(([, n]) => n !== name)),
@@ -187,6 +192,28 @@ export const setName = (names: Names, id: string, text: string): Names => {
 
 // The name the user gave a session, if any (it wins over every other title).
 export const nameOf = (names: Names, id: string | undefined) => (id ? names[id] : undefined)
+
+// ---------- Session notes (the user's, in the plugin store « notes ») ----------
+
+// One plain-text note per session id (🗉), kept as typed (new lines kept, nothing trimmed), at most
+// NOTE_MAX characters. Shown only in CliDesk; never written to a Claude or Desktop file.
+export type Notes = Record<string, string>
+export const NOTE_MAX = 4000
+
+// Only a text under a session id counts; a blank one is no note.
+export const readNotes = (v: unknown): Notes => {
+  const out: Notes = {}
+  if (v && typeof v === 'object' && !Array.isArray(v)) for (const [k, n] of Object.entries(v)) if (str(k) && typeof n === 'string' && n.trim()) out[k] = n.slice(0, NOTE_MAX)
+  return out
+}
+
+// A blank text deletes the note; any other is kept as typed, cut at NOTE_MAX.
+export const setNote = (notes: Notes, id: string, text: string): Notes => {
+  const out = { ...notes }
+  if (text.trim()) out[id] = text.slice(0, NOTE_MAX)
+  else delete out[id]
+  return out
+}
 
 // The user's groups in creation order, then « No group »; empty groups are kept (just made). No cap
 // here: loadCli already reads the CLI_UNFILED_MAX newest unfiled only, and a cut after the open
@@ -612,6 +639,7 @@ export const HELP_GUIDE: readonly { heading?: string; lines: readonly string[] }
       'Status: ✓ this session · ● working · ○ waiting (open, not working). Under the title, in grey: model·effort (O5.5·H = Opus 5.5, high effort), memory, cache, last activity.',
       '↗ opens a copy of the session in Windows Terminal (the session itself stays where it is): split this tab (right, left, down or up), a new tab or a new window. ↗ again hides the choices. With a place set in ⚙, it opens there at once.',
       '✎ renames the session in CliDesk only. To rename it in Claude too, type /rename followed by the name in that session. An empty name brings the title back.',
+      '🗉 keeps your notes on the session, in plain text, saved as you type; their first line shows in grey under the session. Closing the terminal keeps them; claude --resume shows them again. Empty the field to delete them.',
       `🗀 files the session in one of your groups (« Move to… »), or in a new one (« + New group… »). Filing is per conversation: a new session starts in ${NO_GROUP}.`,
       '≡ shows the links of its recent answers and the files git sees changed in its folder (read again every 30 s; only the last 1 MB of its history is read). ≡ again folds them.',
       '✕ closes a waiting session (○), after you confirm. It never shows on this session or on a working one (●). The conversation stays saved: claude --resume reopens it.',
@@ -622,7 +650,7 @@ export const HELP_GUIDE: readonly { heading?: string; lines: readonly string[] }
     lines: [
       `${NO_GROUP}: the open sessions you have not filed. « New session »: one where nothing has been typed yet. « Other Claude programs »: the memory of claude.exe programs with no session.`,
       '+ on a group starts a NEW, empty session in the folder of its newest session, where ↗ continues an existing conversation; same places as ↗.',
-      `A group of yours shows while one of its sessions is open. One that holds no session shows ✕: it deletes the group at once (sessions filed in it more than ${CLI_DAYS} days ago go back to ${NO_GROUP}).`,
+      `A group of yours shows its open sessions; when none of them is open it shows (0) and ✕: ✕ deletes the group at once, and the sessions filed in it (closed, or more than ${CLI_DAYS} days old) go back to ${NO_GROUP}.`,
     ],
   },
 ]
@@ -789,11 +817,12 @@ export const ramSplit = (probe: Probe, files: readonly PidFile[]) => {
 
 const gb = (n: number) => (n / 1024 ** 3).toFixed(1)
 
-// Head line: « RAM: Desktop 3.3 GB · Terminal 1.6 GB · Free 7.5 GB », no Free part when
-// unknown. Memory = working sets; Free = Windows' FreePhysicalMemory, which is Task Manager's
-// « Available » (free pages plus cached ones Windows hands out at once).
+// Head line: « RAM: Desktop 3.3, Terminal 1.6, Free 7.5 GB », no Free part when unknown; one line
+// in a 52-column pane (46 characters at most below 100 GB each). Memory = working sets; Free =
+// Windows' FreePhysicalMemory, which is Task Manager's « Available » (free pages plus cached ones
+// Windows hands out at once).
 export const memHead = (desktop: number, terminal: number, free: number | undefined) =>
-  `RAM: Desktop ${gb(desktop)} GB · Terminal ${gb(terminal)} GB${free !== undefined ? ` · Free ${gb(free)} GB` : ''}`
+  `RAM: Desktop ${gb(desktop)}, Terminal ${gb(terminal)}${free !== undefined ? `, Free ${gb(free)}` : ''} GB`
 
 // A session's prompt cache, desktop-gauge's rule: « ⏱ 23 min left », or « ⏱ cold » once expired.
 export const cacheLeftText = (last: number, now: number) => {
@@ -831,6 +860,11 @@ export const openOrder = (rows: readonly MemRow[], lastOf: (m: MemRow) => number
     Number(b.state === 'active') - Number(a.state === 'active') ||
     (lastOf(b) ?? -Infinity) - (lastOf(a) ?? -Infinity) ||
     b.bytes - a.bytes)
+
+// A list held in the order it was first drawn in (`kept`, its keys; none yet: `keys` as given): a key
+// still there keeps its place, a new one goes to the end (in the order given), a gone one drops out.
+export const keepOrder = (kept: readonly string[] | undefined, keys: readonly string[]) =>
+  kept === undefined ? [...keys] : [...kept.filter(k => keys.includes(k)), ...keys.filter(k => !kept.includes(k))]
 
 // « Close » is offered only on a resting session that is not this one; never on the Desktop app.
 export const canClose = (r: MemRow) => r.state === 'idle' && !r.isSelf && r.pid !== undefined

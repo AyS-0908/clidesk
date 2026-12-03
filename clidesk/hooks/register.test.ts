@@ -130,12 +130,18 @@ const world = (on: On, vfs: Vfs) => {
   const toasts: string[] = []
   const opened: string[] = []
   const backgrounds: unknown[] = []
+  // Every `ui.open` as asked (its title, colour, Escape and focus); every line of the debug log
+  // ($.ui.log). The kit answers no `$.ui.focus` a plugin makes (each rejects: « no implementation for
+  // ui.focus », and no test hook hears it), so a focus request shows as its refusal's log line.
+  const opens: Record<string, unknown>[] = []
+  const logs: string[] = []
   const store = new Map<string, unknown>()
   const clock = mock.clock(on, { now: NOW })
   const env: Record<string, string> = { LOCALAPPDATA: LOCAL, USERPROFILE: 'C:/Users/me', ProgramFiles: 'C:/Program Files' }
   on('env.get', (_, e) => ({ value: env[e.name] }) as never)
   on('fs.list', (_, e) => {
     const dir = norm(e.path)
+    if (sys.unlisted.includes(dir)) throw new Error(`EACCES ${dir}`)
     const out = new Map<string, { name: string; kind: 'file' | 'dir'; size: number; mtimeMs: number; isLink: boolean }>()
     for (const [path, v] of vfs) {
       if (!path.startsWith(`${dir}/`)) continue
@@ -161,7 +167,8 @@ const world = (on: On, vfs: Vfs) => {
     throw new Error(`ENOENT ${e.path}`)
   })
   // Step 2's commands: git, the memory probe, taskkill, the toast. Tests change `sys` to vary them.
-  // `tasklist`: the live claude.exe list; `storeFails`: every store write throws; `wt`: Windows
+  // `tasklist`: the live claude.exe list, `tasklistCode` its exit code; `unlisted`: folders whose listing
+  // fails; `storeFails`: every store write throws; `wt`: Windows
   // Terminal answers 0, answers an error code, or is not found. `git`: one answer for every folder, or
   // an answer per folder (the folder as `git -C` got it).
   type Git = { top: string; prefix: string; status: string } | 'nogit' | 'noexe'
@@ -170,14 +177,18 @@ const world = (on: On, vfs: Vfs) => {
     git: { top: 'C:/work/alpha', prefix: '', status: '' } as Git | ((dir: string) => Git),
     probe: PROBE as unknown,
     tasklist: '"claude.exe","4242","Console","1","300 000 K"\r\n',
+    tasklistCode: 0,
+    unlisted: [] as string[],
     storeFails: false,
+    // Whether an open pane holds the keys, as `$.ui.panes()` says.
+    focused: false,
   }
   const notifies: string[] = []
   const answer = (stdout = '', exitCode = 0, stderr = '') => ({ value: { exitCode, stdout, stderr, isStdoutTruncated: false, isStderrTruncated: false } }) as never
   on('process.run', (_, e) => {
     runs.push({ argv: e.argv, env: e.init?.env })
     const a = e.argv
-    if (a[0] === 'tasklist') return answer(sys.tasklist)
+    if (a[0] === 'tasklist') return answer(sys.tasklist, sys.tasklistCode)
     if (a[0] === 'wt' && sys.wt === 'missing') throw new Error('ENOENT wt')
     if (a[0] === 'wt' && sys.wt === 'fail') return answer('', 2, 'x')
     if (a[0] === 'git') {
@@ -196,8 +207,9 @@ const world = (on: On, vfs: Vfs) => {
   on('ui.notify', (_, e) => { notifies.push(e.text); return { value: { isSent: false, reason: 'no-channel' } } as never })
   on('ui.copy', (_, e) => { copies.push(e.text); return { value: { isCopied: true } } as never })
   on('ui.toast', (_, e) => { toasts.push(e.text); return { value: undefined } as never })
-  on('ui.open', (_, e) => { opened.push(e.id); backgrounds.push((e as { backgroundColor?: unknown }).backgroundColor); return { value: { isPlaced: true } } as never })
-  on('ui.panes', () => ({ value: opened.map(id => ({ id, title: 'Panneau', isShown: true, isFocused: false, isPlaced: true })) }) as never)
+  on('ui.log', (_, e) => { logs.push(e.text); return { value: undefined } as never })
+  on('ui.open', (_, e) => { opened.push(e.id); opens.push({ ...e }); backgrounds.push((e as { backgroundColor?: unknown }).backgroundColor); return { value: { isPlaced: true } } as never })
+  on('ui.panes', () => ({ value: opened.map(id => ({ id, title: 'Panneau', isShown: true, isFocused: sys.focused, isPlaced: true })) }) as never)
   on('ui.close', (_, e) => { opened.splice(opened.indexOf(e.id), 1); return { value: undefined } as never })
   on('command.register', () => ({ value: undefined }) as never)
   on('store.get', (_, e) => ({ value: store.get(e.key) }) as never)
@@ -208,7 +220,7 @@ const world = (on: On, vfs: Vfs) => {
   })
   on('session.start', (_, e) => ({ cwd: e.cwd }) as never)
   on('turn.complete', (_, e) => ({ text: e.answer }) as never)
-  return { runs, reads, copies, toasts, opened, backgrounds, store, clock, sys, notifies }
+  return { runs, reads, copies, toasts, opened, backgrounds, opens, logs, store, clock, sys, notifies }
 }
 
 // A session that runs now (a live pid file, listed by tasklist) but has no memory row (not in the
@@ -425,6 +437,24 @@ const detAt = async (ui: Finder, k: string) => {
   const box = await ui.find({ type: 'Box', key: `det-box:${k}` })
   return box ? { text: box.text, props: (box.children[0] as El).props } : undefined
 }
+// The session blocks in drawing order, by row key (`cli:<id>`, `pid:<pid>`).
+type Keyed = { key?: unknown; props: Record<string, unknown> }
+const rowKeys = async (ui: Found) =>
+  (await ui.findAll({ type: 'Box' })).map(b => String((b as Keyed).key)).filter(k => k.startsWith('row:')).map(k => k.slice(4))
+// The Buttons drawn whose key starts so, in drawing order: their key and text.
+const buttonsFrom = async (ui: Found, start: string) =>
+  (await ui.findAll({ type: 'Button' })).map(b => ({ key: String((b as Keyed).key), text: b.text })).filter(b => b.key.startsWith(start))
+// The « Move to… » strip's buttons (one strip at a time): `move:<session id>:<group>`.
+const moveButtons = (ui: Found) => buttonsFrom(ui, 'move:')
+// A launch menu's buttons (`id` = `cli:<session id>` a row's, `group:<name>` a group's) and its label,
+// the first Text of its strip.
+const menuButtons = (ui: Found, id: string) => buttonsFrom(ui, `menu:${id}:`)
+const menuLabel = async (ui: Finder, id: string) => {
+  const box = await ui.find({ type: 'Box', key: `menu-box:${id}` })
+  return box ? textOf(box.children[0]) : undefined
+}
+// The six places as a launch menu draws them: nothing marked (no current place).
+const PLACES = (id: string) => LAUNCH_CHOICES.map(x => ({ key: `menu:${id}:${x.value}`, text: `○ ${x.label}` }))
 
 test('/panneau opens CliDesk, white, and again closes it', async ($, on) => {
   const { opened, backgrounds, clock } = world(on, pc())
@@ -445,7 +475,7 @@ test('head: « CLIDESK (version) » orange, bold but the version, ⚙, memory, a
   const ui = await mount($, clock)
   const t = await all(ui)
   // Desktop side: app 1500 + 700 MB, its engine 330 MB; terminal: 400 + 350 + 100 + 50 + 10 MB.
-  expect(t.startsWith(`${TITLE_TEXT}\nRAM: Desktop 2.5 GB · Terminal 0.9 GB · Free 11.0 GB\n${rule()}\n▾ NO GROUP`)).toBe(true)
+  expect(t.startsWith(`${TITLE_TEXT}\nRAM: Desktop 2.5, Terminal 0.9, Free 11.0 GB\n${rule()}\n▾ NO GROUP`)).toBe(true)
   expect(t).not.toMatch(/drag|resize|↔/)
   const title = await exact(ui, `CLIDESK (${VERSION})`)
   expect(title?.props.color).toBe(PALETTES.white.TITLE) // orange
@@ -523,23 +553,51 @@ test('↗ on a session: the launch menu at once, no question; ↗ again hides it
   expect(wt()).toEqual([]) // nothing launched on the press
   expect(await ui.find({ type: 'Text', text: /already open|Two windows/ })).toBeUndefined()
   expect(await ui.find({ type: 'Button', key: 'anyway:cli:cli-1' })).toBeUndefined()
-  const menu = () => ui.find({ type: 'Select', key: 'menu:cli:cli-1' })
-  expect((await menu())?.props.options).toEqual(LAUNCH_CHOICES)
-  expect((await menu())?.props.label).toBe('Open a copy in… ')
+  const menu = () => menuButtons(ui, 'cli:cli-1')
+  expect(await menu()).toEqual(PLACES('cli:cli-1'))
+  expect(await menuLabel(ui, 'cli:cli-1')).toBe('Open a copy in…')
   expect((await ui.find({ type: 'Box', key: 'menu-box:cli:cli-1' }))?.props.backgroundColor).toBe(FIELD)
   await $.ui.press({ plugin: PLUGIN, key: 'open:cli:cli-1' })
-  expect(await menu()).toBeUndefined() // a second press closes it
+  expect(await menu()).toEqual([]) // a second press closes it
   await $.ui.press({ plugin: PLUGIN, key: 'open:cli:cli-1' })
-  await $.ui.select({ plugin: PLUGIN, key: 'menu:cli:cli-1', value: 'left' })
+  await $.ui.press({ plugin: PLUGIN, key: 'menu:cli:cli-1:left' })
   expect(wt()).toEqual([['wt', '-w', '0', 'sp', '-V', '-d', 'C:\\work\\harbor', 'claude', '--resume', 'cli-1', '--fork-session', ';', 'swap-pane', 'left']])
   expect(toasts.at(-1)).toBe('A copy of the session opened: Split left.')
-  expect(await menu()).toBeUndefined() // a pick closes it
+  expect(await menu()).toEqual([]) // a pick closes it
   // A session from its memory row: the same, a copy, in the folder of its pid file.
   expect((await titleAt(ui, 'cli:cli-x'))?.text).toBe('Titre IA de x')
   await $.ui.press({ plugin: PLUGIN, key: 'open:cli:cli-x' })
-  await $.ui.select({ plugin: PLUGIN, key: 'menu:cli:cli-x', value: 'tab' })
+  await $.ui.press({ plugin: PLUGIN, key: 'menu:cli:cli-x:tab' })
   expect(wt().at(-1)).toEqual(['wt', '-w', '0', 'nt', '-d', 'C:\\work\\x', 'claude', '--resume', 'cli-x', '--fork-session'])
   expect(wt().length).toBe(2)
+})
+
+test('a launch place opens by a click: six buttons, two per line, nothing marked; the copy opens there with its argv and toast, the menu gone; a group\'s « + » the same', async ($, on) => {
+  const { runs, toasts, clock } = world(on, pc())
+  await $.session.start({ source: 'startup', cwd: 'C:/work' } as never)
+  const ui = await mount($, clock)
+  await clock.settle()
+  const wt = () => runs.filter(r => r.argv[0] === 'wt').map(r => r.argv)
+  await $.ui.press({ plugin: PLUGIN, key: 'open:cli:cli-1' })
+  expect(await menuButtons(ui, 'cli:cli-1')).toEqual(PLACES('cli:cli-1'))
+  expect((await ui.find({ type: 'Button', key: 'menu:cli:cli-1:right' }))?.props.plain).toBe(true)
+  // The settings page's columns: two places a line, each 20 wide, 4 apart.
+  const line = await ui.find({ type: 'Box', key: 'menu-line:cli:cli-1:0' })
+  expect([line?.props.flexDirection, line?.props.columnGap, seen(line)]).toEqual(['row', 4, '○ Split right○ Split left'])
+  expect((await ui.find({ type: 'Box', key: 'cell:menu:cli:cli-1:left' }))?.props.width).toBe(20)
+  await $.ui.press({ plugin: PLUGIN, key: 'menu:cli:cli-1:right' })
+  expect(wt()).toEqual([['wt', '-w', '0', 'sp', '-V', '-d', 'C:\\work\\harbor', 'claude', '--resume', 'cli-1', '--fork-session']])
+  expect(toasts.at(-1)).toBe('A copy of the session opened: Split right.')
+  expect(await menuButtons(ui, 'cli:cli-1')).toEqual([])
+  expect(await ui.find({ type: 'Box', key: 'menu-box:cli:cli-1' })).toBeUndefined()
+  // A group's « + »: a new session, no resume, in its newest session's folder.
+  await $.ui.press({ plugin: PLUGIN, key: 'plus:No group' })
+  expect(await menuButtons(ui, 'group:No group')).toEqual(PLACES('group:No group'))
+  expect(await menuLabel(ui, 'group:No group')).toBe('New session in…')
+  await $.ui.press({ plugin: PLUGIN, key: 'menu:group:No group:window' })
+  expect(wt().at(-1)).toEqual(['wt', '-w', 'new', 'nt', '-d', 'C:\\work\\harbor', 'claude'])
+  expect(toasts.at(-1)).toBe('New session started: New window.')
+  expect(await menuButtons(ui, 'group:No group')).toEqual([])
 })
 
 // Windows Terminal splits its command line on a « ; » inside any argument: a folder or a session id
@@ -555,8 +613,8 @@ test('↗ on a session whose folder holds « ; » is refused: nothing runs, the 
   const ui = await mount($, w.clock)
   await w.clock.settle()
   await $.ui.press({ plugin: PLUGIN, key: 'open:cli:semi' })
-  expect((await ui.find({ type: 'Select', key: 'menu:cli:semi' }))?.props.options).toEqual(LAUNCH_CHOICES) // the menu as always
-  await $.ui.select({ plugin: PLUGIN, key: 'menu:cli:semi', value: 'left' })
+  expect(await menuButtons(ui, 'cli:semi')).toEqual(PLACES('cli:semi')) // the menu as always
+  await $.ui.press({ plugin: PLUGIN, key: 'menu:cli:semi:left' })
   expect(w.runs.filter(r => r.argv[0] === 'wt')).toEqual([])
   expect(w.toasts.at(-1)).toBe('Cannot open: the folder name holds « ; ».')
 })
@@ -589,8 +647,8 @@ test('↗ on a session whose id is not letters, digits and hyphens is refused: n
   await w.clock.settle()
   for (const id of ['-p', 'a;calc']) {
     await $.ui.press({ plugin: PLUGIN, key: `open:cli:${id}` })
-    expect(await ui.find({ type: 'Select', key: `menu:cli:${id}` })).toBeDefined()
-    await $.ui.select({ plugin: PLUGIN, key: `menu:cli:${id}`, value: 'right' })
+    expect(await menuButtons(ui, `cli:${id}`)).toEqual(PLACES(`cli:${id}`))
+    await $.ui.press({ plugin: PLUGIN, key: `menu:cli:${id}:right` })
   }
   expect(w.runs.filter(r => r.argv[0] === 'wt')).toEqual([])
   expect(w.toasts.filter(t => t === 'Cannot open: the session id is not valid.').length).toBe(2)
@@ -603,11 +661,11 @@ test('launch errors keep their words: Windows Terminal answering an error code, 
   await mount($, w.clock)
   w.sys.wt = 'fail'
   await $.ui.press({ plugin: PLUGIN, key: 'open:cli:cli-1' })
-  await $.ui.select({ plugin: PLUGIN, key: 'menu:cli:cli-1', value: 'tab' })
+  await $.ui.press({ plugin: PLUGIN, key: 'menu:cli:cli-1:tab' })
   expect(w.toasts.at(-1)).toBe('Could not open (Windows Terminal answered 2).')
   w.sys.wt = 'missing'
   await $.ui.press({ plugin: PLUGIN, key: 'plus:No group' })
-  await $.ui.select({ plugin: PLUGIN, key: 'menu:group:No group', value: 'tab' })
+  await $.ui.press({ plugin: PLUGIN, key: 'menu:group:No group:tab' })
   expect(w.toasts.at(-1)).toBe('Could not open: Windows Terminal (wt) not found.')
 })
 
@@ -620,18 +678,18 @@ test('one launch menu at a time: ↗ on another row moves it there', async ($, o
   const ui = await mount($, clock)
   await $.ui.press({ plugin: PLUGIN, key: 'open:cli:cli-2' })
   await $.ui.press({ plugin: PLUGIN, key: 'open:cli:cli-1' })
-  expect(await ui.find({ type: 'Select', key: 'menu:cli:cli-2' })).toBeUndefined()
-  expect(await ui.find({ type: 'Select', key: 'menu:cli:cli-1' })).toBeDefined()
+  expect(await menuButtons(ui, 'cli:cli-2')).toEqual([])
+  expect(await menuButtons(ui, 'cli:cli-1')).toEqual(PLACES('cli:cli-1'))
 })
 
-test('this very session: marked ✓, only ✎ ≡ 🗀 (no ↗, no ✕); « this session » under it', async ($, on) => {
+test('this very session: marked ✓, only ✎ 🗉 ≡ 🗀 (no ↗, no ✕); « this session » under it', async ($, on) => {
   const vfs = pc()
   vfs.set(`${HOME}/projects/C--work-alpha/self-id.jsonl`, { text: jsonl({ id: 'self-id', cwd: 'C:\\work\\alpha', entry: 'cli', title: 'Moi-même' }), mtime: NOW })
   const { clock } = world(on, vfs)
   await $.session.start({ source: 'startup', cwd: 'C:/work' } as never)
   const ui = await mount($, clock)
   await clock.settle()
-  expect(await all(ui)).toMatch(new RegExp(`✓\\nMoi-même\\n✎\\n≡\\n🗀\\n350 MB · ${whenText(NOW, NOW)} · this session`))
+  expect(await all(ui)).toMatch(new RegExp(`✓\\nMoi-même\\n✎\\n🗉\\n≡\\n🗀\\n350 MB · ${whenText(NOW, NOW)} · this session`))
   expect((await exact(ui, '✓'))?.props.color).toBe('#4792e6')
   expect(await ui.find({ type: 'Button', key: 'rename:cli:self-id' })).toBeDefined()
   expect(await ui.find({ type: 'Button', key: 'kill:pid:6262' })).toBeUndefined()
@@ -647,7 +705,7 @@ test('open sessions: ● green while working, ○ grey at rest; working first; t
   await clock.settle()
   const t = await all(ui)
   expect(t).toContain('▾ NO GROUP\n(4)') // harbor, then zeta, moi, nom-du-fichier: no history row
-  expect(t).toMatch(/●\nNew session\n✎\n🗀\nzeta/) // busy
+  expect(t).toMatch(/●\nNew session\n✎\n🗉\n🗀\nzeta/) // busy
   expect(t).toMatch(/○\nharbor plan 7/) // idle
   expect(t.indexOf('harbor plan 7')).toBeLessThan(t.indexOf('zeta ·')) // the group's own rows, then the merged ones
   expect(t.indexOf('zeta ·')).toBeLessThan(t.indexOf('alpha ·')) // working first
@@ -655,20 +713,68 @@ test('open sessions: ● green while working, ○ grey at rest; working first; t
   expect((await exact(ui, '○'))?.props.color).toBe('#59636e')
 })
 
+test('a session keeps its place while the pane is open: one turning working moves nothing, a new one goes last; the pane opened again sorts afresh', async ($, on) => {
+  const vfs = pc()
+  const EXE = 'C:\\Users\\me\\.local\\bin\\claude.exe'
+  const pid = (n: number, sessionId: string, cwd: string, status?: string) =>
+    vfs.set(`${HOME}/sessions/${n}.json`, { text: JSON.stringify({ pid: n, sessionId, cwd, ...(status ? { status } : {}), statusUpdatedAt: NOW, entrypoint: 'cli' }), mtime: NOW })
+  pid(3232, 'cli-2', 'C:\\work\\essai', 'idle') // essai runs too, at rest
+  const w = world(on, vfs)
+  w.sys.probe = { ...PROBE, procs: [...PROBE.procs, { pid: 3232, ws: 200 * MB, path: EXE }] }
+  await $.session.start({ source: 'startup', cwd: 'C:/work' } as never)
+  const ui = await mount($, w.clock)
+  await w.clock.settle()
+  // Sorted once both reads answered: at rest, the warmest cache first; with no history, working first, then the largest.
+  expect(await rowKeys(ui)).toEqual(['cli:cli-1', 'cli:cli-2', 'pid:8585', 'pid:6262', 'pid:7373'])
+  // essai and x turn working, a new session (no history yet, working) starts: no row moves, the new one goes last.
+  pid(3232, 'cli-2', 'C:\\work\\essai', 'busy')
+  pid(7373, 'cli-x', 'C:\\work\\x', 'busy')
+  pid(3434, 'cli-new', 'C:\\work\\neuf', 'busy')
+  w.sys.probe = { ...PROBE, procs: [...PROBE.procs, { pid: 3232, ws: 200 * MB, path: EXE }, { pid: 3434, ws: 500 * MB, path: EXE }] }
+  await w.clock.advance(31_000) // the memory is read again
+  await w.clock.settle()
+  expect(await rowKeys(ui)).toEqual(['cli:cli-1', 'cli:cli-2', 'pid:8585', 'pid:6262', 'pid:7373', 'pid:3434'])
+  // Closed and opened again: sorted afresh (working first, then the largest).
+  expect((await $.command.run({ command: 'clidesk', args: '' } as never)).text).toBe('CliDesk opened.')
+  expect((await $.command.run({ command: 'clidesk', args: '' } as never)).text).toBe('CliDesk closed.')
+  expect((await $.command.run({ command: 'clidesk', args: '' } as never)).text).toBe('CliDesk opened.')
+  await w.clock.settle()
+  await w.clock.settle()
+  expect(await rowKeys(ui)).toEqual(['cli:cli-2', 'cli:cli-1', 'pid:3434', 'pid:7373', 'pid:8585', 'pid:6262'])
+})
+
 // White pane: on white, the terminal's own (light) text colour would vanish, so
-// every Text names one of the dark colours and none is dim; Input and Select sit on the theme's
-// inverse strip. Covers the head, both questions, a new group field, « Move to… », Links and Files.
+// every Text names one of the dark colours and none is dim; but the input fields, « Move to… » and the
+// launch menu sit on the theme's inverse strip, where a Text names no colour: the terminal's own stands
+// out there, a dark one would vanish on the black strip of a dark theme. Covers the head, both
+// questions, a new group field, « Move to… », the launch menus, Links and Files.
 const PALETTE = ['#1f2328', '#59636e', '#4792e6', '#c2410c', '#1a7f37', '#9a6700', '#0969da', '#cf222e']
-const allDark = async (ui: Found) => {
-  for (const t of await ui.findAll({ type: 'Text' })) {
-    expect({ text: t.text, color: PALETTE.includes(String(t.props.color)), dim: t.props.dimColor === true }).toEqual({ text: t.text, color: true, dim: false })
+// Every Text of the pane in drawing order, and whether it sits on the inverse strip (a Box of
+// background FIELD).
+const paneTexts = async (ui: Finder) => {
+  const out: { text: string; color: unknown; dim: boolean; strip: boolean }[] = []
+  const walk = (e: unknown, onStrip: boolean) => {
+    if (typeof e === 'string' || !e) return
+    const el = e as El
+    const strip = onStrip || (el.type === 'Box' && el.props?.backgroundColor === FIELD)
+    if (el.type === 'Text') out.push({ text: textOf(el), color: el.props?.color, dim: el.props?.dimColor === true, strip })
+    for (const c of el.children ?? []) walk(c, strip)
   }
+  walk(await ui.find({ type: 'Box', key: 'root' }), false)
+  return out
+}
+const allDark = async (ui: Found & Finder) => {
+  const ts = await paneTexts(ui)
+  for (const t of ts) {
+    expect({ text: t.text, strip: t.strip, color: t.strip ? t.color === undefined : PALETTE.includes(String(t.color)), dim: t.dim }).toEqual({ text: t.text, strip: t.strip, color: true, dim: false })
+  }
+  expect(ts.length).toBe((await ui.findAll({ type: 'Text' })).length) // every Text of the pane walked
 }
 
-test('white pane: every text dark, none dim; input fields on the inverse strip', async ($, on) => {
+test('white pane: every text dark, none dim, but on the inverse strip (input fields, « Move to… », the launch menu) where a text names no colour', async ($, on) => {
   const { ui, clock } = await memTab($, on)
   await $.ui.press({ plugin: PLUGIN, key: 'file:cli:cli-1' }) // « Move to… »
-  await $.ui.select({ plugin: PLUGIN, key: 'move:cli-1', value: ' new' }) // and its « New group » field
+  await $.ui.press({ plugin: PLUGIN, key: 'move:cli-1: new' }) // and its « New group » field
   await $.ui.press({ plugin: PLUGIN, key: 'open:cli:cli-1' }) // a session's launch menu
   await $.ui.press({ plugin: PLUGIN, key: 'kill:pid:5151' }) // the « Close? » question
   await $.ui.press({ plugin: PLUGIN, key: 'rename:cli:cli-1' }) // the name field
@@ -775,38 +881,60 @@ test('🗀 files a session: « Move to… » lists the groups, No group and « +
   await clock.settle()
   expect(await ui.find({ type: 'Button', key: 'sort' })).toBeUndefined()
   expect(await ui.find({ type: 'Button', key: 'add-group' })).toBeUndefined()
-  expect(await ui.find({ type: 'Select', key: 'move:cli-1' })).toBeUndefined() // none until 🗀 is pressed
+  expect(await moveButtons(ui)).toEqual([]) // none until 🗀 is pressed
   const file = () => ui.find({ type: 'Button', key: 'file:cli:cli-1' })
   expect([(await file())?.text, (await file())?.props.label, (await file())?.props.dimColor]).toEqual(['🗀 ', 'Move to a group', true])
   await $.ui.press({ plugin: PLUGIN, key: 'file:cli:cli-1' })
-  const pick = await ui.find({ type: 'Select', key: 'move:cli-1' })
-  expect([pick?.props.label, pick?.props.value]).toEqual(['Move to… ', 'No group'])
-  expect((pick?.props.options as { label: string }[]).map(o => o.label)).toEqual(['G', 'No group', '+ New group…'])
+  expect(textOf((await ui.find({ type: 'Box', key: 'move-box:cli-1' }))?.children[0])).toBe('Move to…')
+  expect((await moveButtons(ui)).map(b => b.text)).toEqual(['○ G', '◉ No group', '+ New group…'])
   expect((await file())?.props.dimColor).toBe(false) // dark while its strip is open
   // « + New group… »: a name field; the group is made and the session filed in it, the strip closes.
-  await $.ui.select({ plugin: PLUGIN, key: 'move:cli-1', value: ' new' })
-  expect((await ui.find({ type: 'Input', key: 'new-group' }))?.props.label).toBe('New group')
-  await $.ui.input({ plugin: PLUGIN, key: 'new-group', text: ' HARBOR DOCS ' })
+  await tap($, clock, 'move:cli-1: new')
+  expect((await fieldAt(ui, 'new-group'))?.props.label).toBe('New group')
+  await typeIn($, ui, 'new-group', ' HARBOR DOCS ')
   expect(store.get('groups')).toEqual({ names: ['G', 'HARBOR DOCS'], assign: { 'cli-1': 'HARBOR DOCS' } })
-  expect(await ui.find({ type: 'Select', key: 'move:cli-1' })).toBeUndefined()
-  expect(await ui.find({ type: 'Input', key: 'new-group' })).toBeUndefined()
+  expect(await moveButtons(ui)).toEqual([])
+  expect(await fieldAt(ui, 'new-group')).toBeUndefined()
   // Open: its group is drawn, counting it, folded until pressed.
   expect(await all(ui)).toContain('▸ HARBOR DOCS\n(1)\n+')
   await $.ui.press({ plugin: PLUGIN, key: 'fold:c:HARBOR DOCS' })
   expect((await titleAt(ui, 'cli:cli-1'))?.text).toBe('harbor plan 7')
   // A pick files it in a group that exists; a second 🗀 closes the strip with no change.
   await $.ui.press({ plugin: PLUGIN, key: 'file:cli:cli-1' })
-  await $.ui.select({ plugin: PLUGIN, key: 'move:cli-1', value: 'G' })
+  await $.ui.press({ plugin: PLUGIN, key: 'move:cli-1:G' })
   expect(store.get('groups')).toEqual({ names: ['G', 'HARBOR DOCS'], assign: { 'cli-1': 'G' } })
   await $.ui.press({ plugin: PLUGIN, key: 'fold:c:G' })
   await $.ui.press({ plugin: PLUGIN, key: 'file:cli:cli-1' })
   await $.ui.press({ plugin: PLUGIN, key: 'file:cli:cli-1' })
-  expect(await ui.find({ type: 'Select', key: 'move:cli-1' })).toBeUndefined()
+  expect(await moveButtons(ui)).toEqual([])
   // A session with no history yet is filed by its session id too.
   await $.ui.press({ plugin: PLUGIN, key: 'file:pid:7373' })
-  await $.ui.select({ plugin: PLUGIN, key: 'move:cli-x', value: 'G' })
+  await $.ui.press({ plugin: PLUGIN, key: 'move:cli-x:G' })
   expect(store.get('groups')).toEqual({ names: ['G', 'HARBOR DOCS'], assign: { 'cli-1': 'G', 'cli-x': 'G' } })
   expect(await all(ui)).toContain('▾ G\n(2)')
+})
+
+test('« Move to… » files a session by a click on a group: the groups read again first, the strip gone', async ($, on) => {
+  const { store, clock } = world(on, pc())
+  store.set('groups', { names: ['G', 'H'], assign: {} })
+  await $.session.start({ source: 'startup', cwd: 'C:/work' } as never)
+  const ui = await mount($, clock)
+  await clock.settle()
+  await $.ui.press({ plugin: PLUGIN, key: 'file:cli:cli-1' })
+  // One button a line, in the settings page's look: ◉ the stored group, ○ the others.
+  expect((await ui.find({ type: 'Box', key: 'move-box:cli-1' }))?.props.flexDirection).toBe('column')
+  expect(await moveButtons(ui)).toEqual([
+    { key: 'move:cli-1:G', text: '○ G' },
+    { key: 'move:cli-1:H', text: '○ H' },
+    { key: 'move:cli-1:No group', text: '◉ No group' },
+    { key: 'move:cli-1: new', text: '+ New group…' },
+  ])
+  expect((await ui.find({ type: 'Button', key: 'move:cli-1:G' }))?.props.plain).toBe(true)
+  store.set('groups', { names: ['G', 'H'], assign: { 'cli-x': 'H' } }) // another pane, after this one's last read
+  await $.ui.press({ plugin: PLUGIN, key: 'move:cli-1:G' })
+  expect(store.get('groups')).toEqual({ names: ['G', 'H'], assign: { 'cli-x': 'H', 'cli-1': 'G' } })
+  expect(await moveButtons(ui)).toEqual([])
+  expect(await ui.find({ type: 'Box', key: 'move-box:cli-1' })).toBeUndefined()
 })
 
 test('Move keeps a filing saved meanwhile in another pane', async ($, on) => {
@@ -817,7 +945,7 @@ test('Move keeps a filing saved meanwhile in another pane', async ($, on) => {
   store.set('groups', { names: ['G', 'H'], assign: { 'cli-x': 'H' } }) // another pane, after this one's last read
 
   await $.ui.press({ plugin: PLUGIN, key: 'file:cli:cli-1' })
-  await $.ui.select({ plugin: PLUGIN, key: 'move:cli-1', value: 'G' })
+  await $.ui.press({ plugin: PLUGIN, key: 'move:cli-1:G' })
 
   expect(store.get('groups')).toEqual({ names: ['G', 'H'], assign: { 'cli-x': 'H', 'cli-1': 'G' } })
 })
@@ -826,14 +954,54 @@ test('+ New group keeps a group made meanwhile in another pane', async ($, on) =
   const { store, clock } = world(on, pc())
   store.set('groups', { names: ['G'], assign: {} })
   await $.session.start({ source: 'startup', cwd: 'C:/work' } as never)
-  await mount($, clock)
+  const ui = await mount($, clock)
   await $.ui.press({ plugin: PLUGIN, key: 'file:cli:cli-1' })
-  await $.ui.select({ plugin: PLUGIN, key: 'move:cli-1', value: ' new' })
+  await tap($, clock, 'move:cli-1: new')
   store.set('groups', { names: ['G', 'Other'], assign: { 'cli-x': 'Other' } }) // another pane, while the name is typed
 
-  await $.ui.input({ plugin: PLUGIN, key: 'new-group', text: 'New' })
+  await typeIn($, ui, 'new-group', 'New')
 
   expect(store.get('groups')).toEqual({ names: ['G', 'Other', 'New'], assign: { 'cli-x': 'Other', 'cli-1': 'New' } })
+})
+
+test('« Move to… » shows the stored group each time it opens (◉, the others ○): after a pick, and after a filing saved in another pane', async ($, on) => {
+  const { store, clock } = world(on, pc())
+  store.set('groups', { names: ['G', 'H'], assign: { 'cli-1': 'G' } })
+  await $.session.start({ source: 'startup', cwd: 'C:/work' } as never)
+  const ui = await mount($, clock)
+  await clock.settle()
+  const marked = async () => (await moveButtons(ui)).filter(b => b.text.startsWith('◉')).map(b => b.key)
+  await $.ui.press({ plugin: PLUGIN, key: 'fold:c:G' })
+  await $.ui.press({ plugin: PLUGIN, key: 'fold:c:H' })
+  await $.ui.press({ plugin: PLUGIN, key: 'file:cli:cli-1' })
+  expect(await marked()).toEqual(['move:cli-1:G'])
+  await $.ui.press({ plugin: PLUGIN, key: 'move:cli-1:H' })
+  expect(store.get('groups')).toEqual({ names: ['G', 'H'], assign: { 'cli-1': 'H' } })
+  // Opened again: on H.
+  await $.ui.press({ plugin: PLUGIN, key: 'file:cli:cli-1' })
+  expect(await marked()).toEqual(['move:cli-1:H'])
+  await $.ui.press({ plugin: PLUGIN, key: 'file:cli:cli-1' }) // closed with no pick
+  // Another pane files it back into G; read again within 60 s: the strip opens on G.
+  store.set('groups', { names: ['G', 'H'], assign: { 'cli-1': 'G' } })
+  await clock.advance(61_000)
+  await clock.settle()
+  await $.ui.press({ plugin: PLUGIN, key: 'file:cli:cli-1' })
+  expect(await marked()).toEqual(['move:cli-1:G'])
+})
+
+test('« Move to… » for a session filed in a group no longer listed: ◉ on « No group », where it is drawn', async ($, on) => {
+  const { store, clock } = world(on, pc())
+  // A stored assignment to a group gone from the list (readGroups drops it; the strip's own check too).
+  store.set('groups', { names: ['G'], assign: { 'cli-1': 'Gone' } })
+  await $.session.start({ source: 'startup', cwd: 'C:/work' } as never)
+  const ui = await mount($, clock)
+  await clock.settle()
+  await $.ui.press({ plugin: PLUGIN, key: 'file:cli:cli-1' })
+  expect(await moveButtons(ui)).toEqual([
+    { key: 'move:cli-1:G', text: '○ G' },
+    { key: 'move:cli-1:No group', text: '◉ No group' },
+    { key: 'move:cli-1: new', text: '+ New group…' },
+  ])
 })
 
 test('✕ Delete group keeps a move saved meanwhile in another pane', async ($, on) => {
@@ -886,17 +1054,26 @@ test('« + » only on terminal groups listing a session whose newest has a folde
   const wt = () => w.runs.filter(r => r.argv[0] === 'wt').map(r => r.argv)
   await $.ui.press({ plugin: PLUGIN, key: `plus:${LONG_GROUP}` })
   expect(wt()).toEqual([])
-  expect((await ui.find({ type: 'Select', key: `menu:group:${LONG_GROUP}` }))?.props.label).toBe('New session in… ')
-  await $.ui.select({ plugin: PLUGIN, key: `menu:group:${LONG_GROUP}`, value: 'tab' })
+  expect(await menuLabel(ui, `group:${LONG_GROUP}`)).toBe('New session in…')
+  await $.ui.press({ plugin: PLUGIN, key: `menu:group:${LONG_GROUP}:tab` })
   expect(wt().at(-1)).toEqual(['wt', '-w', '0', 'nt', '-d', 'C:\\work\\g2', 'claude'])
   expect(w.toasts.at(-1)).toBe('New session started: New tab.')
   await $.ui.press({ plugin: PLUGIN, key: 'plus:No group' })
   await $.ui.press({ plugin: PLUGIN, key: 'plus:No group' })
-  expect(await ui.find({ type: 'Select', key: 'menu:group:No group' })).toBeUndefined() // a second press closes it
+  expect(await menuButtons(ui, 'group:No group')).toEqual([]) // a second press closes it
   await $.ui.press({ plugin: PLUGIN, key: 'plus:No group' })
-  await $.ui.select({ plugin: PLUGIN, key: 'menu:group:No group', value: 'down' })
+  await $.ui.press({ plugin: PLUGIN, key: 'menu:group:No group:down' })
   expect(wt().at(-1)).toEqual(['wt', '-w', '0', 'sp', '-H', '-d', 'C:\\work\\fresh', 'claude'])
   expect(wt().length).toBe(2)
+  // « Move to… » at this width: a group name too long for its line is clipped there; a click files the
+  // whole name.
+  await $.ui.press({ plugin: PLUGIN, key: 'fold:c:Sans dossier' })
+  await $.ui.press({ plugin: PLUGIN, key: 'file:cli:nocwd' })
+  const long = (await ui.find({ type: 'Button', key: `move:nocwd:${LONG_GROUP}` }))?.text ?? ''
+  expect(long).toMatch(/^○ .+…$/)
+  expect(4 + long.length).toBeLessThanOrEqual(48) // the strip one step under its row (indent 4)
+  await $.ui.press({ plugin: PLUGIN, key: `move:nocwd:${LONG_GROUP}` })
+  expect(w.store.get('groups')).toEqual({ names: [LONG_GROUP, 'Sans dossier', 'Vide'], assign: { g1: LONG_GROUP, g2: LONG_GROUP, nocwd: LONG_GROUP, gone: 'Vide' } })
 })
 
 test('✕ on an empty user group deletes it at once: its name and every assignment to it leave the store', async ($, on) => {
@@ -935,20 +1112,20 @@ test('a session block: two lines (title and actions with ≡; grey details alone
   const ui = await mount($, w.clock)
   await w.clock.settle()
   const t = await all(ui)
-  // Titled, open: mark, title, ✎ ↗ ≡ 🗀 ✕ (≡ on line 1, 🗀 before ✕); beneath: RAM · cache · last
+  // Titled, open: mark, title, ✎ 🗉 ↗ ≡ 🗀 ✕ (≡ on line 1, 🗀 before ✕); beneath: RAM · cache · last
   // activity (no folder), nothing else.
-  expect(t).toContain(`○\nharbor plan 7\n✎\n↗\n≡\n🗀\n✕\n400 MB · cache 23 min · ${whenText(NOW - 2 * 3600_000, NOW)}\n · cache 23 min\n○\n“bonjour”`) // the cache run is also a Text of its own
-  // Untitled, open with no memory row: ○, « “first request” », ✎ ↗ ≡ 🗀 (no ✕); beneath: folder · last activity.
-  expect(t).toContain(`○\n“bonjour”\n✎\n↗\n≡\n🗀\nessai · ${whenText(NOW - 5 * 3600_000, NOW)}\n`)
+  expect(t).toContain(`○\nharbor plan 7\n✎\n🗉\n↗\n≡\n🗀\n✕\n400 MB · cache 23 min · ${whenText(NOW - 2 * 3600_000, NOW)}\n · cache 23 min\n○\n“bonjour”`) // the cache run is also a Text of its own
+  // Untitled, open with no memory row: ○, « “first request” », ✎ 🗉 ↗ ≡ 🗀 (no ✕); beneath: folder · last activity.
+  expect(t).toContain(`○\n“bonjour”\n✎\n🗉\n↗\n≡\n🗀\nessai · ${whenText(NOW - 5 * 3600_000, NOW)}\n`)
   expect((await detAt(ui, 'cli:cli-2'))?.props.color).toBe('#59636e') // grey
   expect((await ui.find({ type: 'Box', key: 'det-box:cli:cli-2' }))?.props.paddingLeft).toBe(4) // under the title
   // ≡ in the actions of line 1 (button « Links and files »); none on a session with no history row.
-  expect(seen(await ui.find({ type: 'Box', key: 'acts:cli:cli-2' }))).toBe('✎↗≡🗀')
+  expect(seen(await ui.find({ type: 'Box', key: 'acts:cli:cli-2' }))).toBe('✎🗉↗≡🗀')
   // Two blank columns between symbols: the space in each Button (its press area) and a gap of one.
   expect((await ui.find({ type: 'Box', key: 'acts:cli:cli-2' }))?.props.columnGap).toBe(1)
-  for (const key of ['rename:cli:cli-2', 'open:cli:cli-2', 'details:cli:cli-2', 'file:cli:cli-2', 'plus:NO_GROUP_KEY']) {
+  for (const key of ['rename:cli:cli-2', 'notes:cli:cli-2', 'open:cli:cli-2', 'details:cli:cli-2', 'file:cli:cli-2', 'plus:NO_GROUP_KEY']) {
     const b = await ui.find({ type: 'Button', key: key.replace('NO_GROUP_KEY', 'No group') })
-    expect([key, b?.text.length, b?.text.endsWith(' ')]).toEqual([key, key.startsWith('file') ? 3 : 2, true])
+    expect([key, b?.text.length, b?.text.endsWith(' ')]).toEqual([key, /^(file|notes):/.test(key) ? 3 : 2, true]) // 🗀 and 🗉: two code units
   }
   expect((await ui.find({ type: 'Button', key: 'details:cli:cli-2' }))?.props.label).toBe('Links and files')
   expect(await ui.find({ type: 'Box', key: 'line2:cli:cli-2' })).toBeUndefined()
@@ -967,7 +1144,7 @@ test('an untitled session: line 1 = its first request (else its folder), clipped
 })
 
 // Line 1 never wraps: indent 2, mark and space 2, the title, a space, the actions (one cell each and
-// two spaces between, ≡ 🗀 included), one spare cell (a terminal may draw ↗ 🗀 wider) fit in the pane's
+// two spaces between, 🗉 ≡ 🗀 included), one spare cell (a terminal may draw ↗ 🗀 wider) fit in the pane's
 // width; line 2, its grey text alone, too.
 const fitsWidth = async (ui: Finder, k: string, cols: number, glyphs: number) => {
   const title = await titleAt(ui, k)
@@ -990,13 +1167,13 @@ const longWorld = (on: On) => {
   return w
 }
 
-test('width: at the test pane width (90) the title is clipped, line 1 keeps ✎ ↗ ≡ 🗀 ✕ whole and never wraps', async ($, on) => {
+test('width: at the test pane width (90) the title is clipped, line 1 keeps ✎ 🗉 ↗ ≡ 🗀 ✕ whole and never wraps', async ($, on) => {
   const { clock } = longWorld(on)
   await $.session.start({ source: 'startup', cwd: 'C:/work' } as never)
   const ui = await mount($, clock)
   await clock.settle()
-  await fitsWidth(ui as never, 'cli:cli-1', 86, 5) // open, resting: ✎ ↗ ≡ 🗀 ✕
-  await fitsWidth(ui as never, 'cli:cli-2', 86, 4) // open, no memory row: ✎ ↗ ≡ 🗀
+  await fitsWidth(ui as never, 'cli:cli-1', 86, 6) // open, resting: ✎ 🗉 ↗ ≡ 🗀 ✕
+  await fitsWidth(ui as never, 'cli:cli-2', 86, 5) // open, no memory row: ✎ 🗉 ↗ ≡ 🗀
   expect((await titleAt(ui, 'cli:cli-1'))?.text).toMatch(/…$/)
   expect((await detAt(ui, 'cli:cli-1'))?.text).toBe(`400 MB · cache 23 min · ${whenText(NOW - 2 * 3600_000, NOW)}`) // room enough: whole
   expect((await detAt(ui, 'cli:cli-2'))?.text).toBe(`${LONG.slice(8)} · ${whenText(NOW - 5 * 3600_000, NOW)}`) // line 2 alone: the folder whole
@@ -1009,8 +1186,8 @@ test('width: in a narrow pane (52 columns) line 1 still fits', async ($, on) => 
   await clock.settle()
   await clock.settle()
   await clock.settle()
-  await fitsWidth(ui as never, 'cli:cli-1', 48, 5)
-  await fitsWidth(ui as never, 'cli:cli-2', 48, 4)
+  await fitsWidth(ui as never, 'cli:cli-1', 48, 6)
+  await fitsWidth(ui as never, 'cli:cli-2', 48, 5)
   // Line 2 holds the grey text alone: a titled session's is whole; an
   // untitled one's folder is shortened first.
   expect((await detAt(ui, 'cli:cli-1'))?.text).toBe(`400 MB · cache 23 min · ${whenText(NOW - 2 * 3600_000, NOW)}`)
@@ -1043,25 +1220,95 @@ test('every open session is drawn once: past the 15 newest unfiled, from its mem
   // x16 moved to « No group »: 16 rows there now (the 15 read, and x16), x16 the oldest; still drawn, once.
   await $.ui.press({ plugin: PLUGIN, key: 'fold:c:G' })
   await $.ui.press({ plugin: PLUGIN, key: 'file:cli:x16' })
-  await $.ui.select({ plugin: PLUGIN, key: 'move:x16', value: 'No group' })
+  await $.ui.press({ plugin: PLUGIN, key: 'move:x16:No group' })
   t = await all(ui)
   expect((await titleAt(ui, 'cli:x16'))?.text).toBe('extra 16')
   expect(t.split('extra 16').length).toBe(2)
   expect(t).toContain('▾ NO GROUP\n(6)\n+')
 })
 
-test('a user group whose sessions are all closed is not drawn, so never offers ✕; one holding none stays, with ✕', async ($, on) => {
+test('a user group whose filed sessions are all closed, the open sessions known: « (0) », ✕, no « + »; ✕ deletes it and every assignment to it', async ($, on) => {
   const w = world(on, pc())
   w.store.set('groups', { names: ['G', 'Vide'], assign: { 'cli-2': 'G' } })
   await $.session.start({ source: 'startup', cwd: 'C:/work' } as never)
   const ui = await mount($, w.clock)
   await w.clock.settle()
+  expect(await all(ui)).toContain('▸ G\n(0)\n✕') // cli-2 has no process: listed nowhere, the group drawn empty
+  expect(await all(ui)).toContain('▸ VIDE\n(0)\n✕') // a group holding none: the same
+  expect(await ui.find({ type: 'Button', key: 'plus:G' })).toBeUndefined() // never « + » with ✕
+  expect(await all(ui)).not.toContain('“bonjour”')
+  await $.ui.press({ plugin: PLUGIN, key: 'delgroup:G' })
+  await w.clock.settle()
+  expect(w.store.get('groups')).toEqual({ names: ['Vide'], assign: {} }) // cli-2 back to « No group »
   expect(await ui.find({ type: 'Button', key: 'fold:c:G' })).toBeUndefined()
-  expect(await ui.find({ type: 'Button', key: 'delgroup:G' })).toBeUndefined() // one press would unfile cli-2
-  expect(await ui.find({ type: 'Button', key: 'plus:G' })).toBeUndefined()
-  expect(await all(ui)).toContain('▸ VIDE\n(0)\n✕') // a group holding none: drawn, ✕ deletes it
-  expect(await all(ui)).not.toContain('“bonjour”') // closed: listed nowhere
-  expect(w.store.get('groups')).toEqual({ names: ['G', 'Vide'], assign: { 'cli-2': 'G' } })
+  expect(HELP.join('\n')).toMatch(/none of them is open it shows \(0\) and ✕/) // the guide says so
+})
+
+test('a user group whose filed session looks closed while the open sessions are unknown: the session listed, « (1) », no ✕; the projects folder unread: no ✕', async ($, on) => {
+  const vfs = pc()
+  // harbor's live process, its pid file in a shape that does not parse: the open sessions are unknown.
+  const broken = JSON.stringify({ pid: 5151, sessionUuid: 'cli-1', cwd: 'C:\\work\\harbor', status: 'idle', entrypoint: 'cli' })
+  vfs.set(`${HOME}/sessions/5151.json`, { text: broken, mtime: NOW })
+  const w = world(on, vfs)
+  w.sys.tasklist += '"claude.exe","5151","Console","1","400 K"\r\n'
+  w.store.set('groups', { names: ['G'], assign: { 'cli-2': 'G' } })
+  await $.session.start({ source: 'startup', cwd: 'C:/work' } as never)
+  const ui = await mount($, w.clock)
+  await w.clock.settle()
+  expect(await all(ui)).toContain('Open sessions unknown')
+  expect(await all(ui)).toContain('▸ G\n(1)\n+') // listed while unknown; one press of a ✕ would unfile it
+  expect(await ui.find({ type: 'Button', key: 'delgroup:G' })).toBeUndefined()
+  // The pid file parses again, the projects folder can no longer be listed: still no ✕.
+  vfs.set(`${HOME}/sessions/5151.json`, { text: JSON.stringify({ pid: 5151, sessionId: 'cli-1', cwd: 'C:\\work\\harbor', status: 'idle', entrypoint: 'cli' }), mtime: NOW })
+  w.sys.unlisted.push(`${HOME}/projects`)
+  await w.clock.advance(61_000)
+  await w.clock.settle()
+  expect(await all(ui)).toContain('Session histories unavailable')
+  expect(await all(ui)).not.toContain('Open sessions unknown')
+  expect(await ui.find({ type: 'Button', key: 'fold:c:G' })).toBeDefined()
+  expect(await ui.find({ type: 'Button', key: 'delgroup:G' })).toBeUndefined()
+  expect(w.store.get('groups')).toEqual({ names: ['G'], assign: { 'cli-2': 'G' } })
+})
+
+test('a user group holding no session read: no ✕ while the open sessions are unknown, ✕ once they are known', async ($, on) => {
+  const vfs = pc()
+  const broken = JSON.stringify({ pid: 5151, sessionUuid: 'cli-1', cwd: 'C:\\work\\harbor', status: 'idle', entrypoint: 'cli' })
+  vfs.set(`${HOME}/sessions/5151.json`, { text: broken, mtime: NOW })
+  const w = world(on, vfs)
+  w.sys.tasklist += '"claude.exe","5151","Console","1","400 K"\r\n'
+  w.store.set('groups', { names: ['Vide'], assign: { 'cli-gone': 'Vide' } }) // cli-gone: not read (older, or another folder)
+  await $.session.start({ source: 'startup', cwd: 'C:/work' } as never)
+  const ui = await mount($, w.clock)
+  await w.clock.settle()
+  expect(await all(ui)).toContain('Open sessions unknown')
+  expect(await all(ui)).toContain('▸ VIDE\n(0)')
+  expect(await ui.find({ type: 'Button', key: 'delgroup:Vide' })).toBeUndefined()
+  vfs.set(`${HOME}/sessions/5151.json`, { text: JSON.stringify({ pid: 5151, sessionId: 'cli-1', cwd: 'C:\\work\\harbor', status: 'idle', entrypoint: 'cli' }), mtime: NOW })
+  await w.clock.advance(61_000)
+  await w.clock.settle()
+  expect(await all(ui)).not.toContain('Open sessions unknown')
+  expect(await all(ui)).toContain('▸ VIDE\n(0)\n✕')
+})
+
+test('a user group holding only an open session with no history yet: no ✕ while the memory read has failed (that session is drawn from its memory row only); the memory back, the session under it, « (1) », no ✕', async ($, on) => {
+  const w = world(on, pc())
+  w.sys.probe = 'not a probe'
+  w.store.set('groups', { names: ['Z'], assign: { 'cli-z': 'Z' } }) // cli-z: pid 8585, running, no history file
+  await $.session.start({ source: 'startup', cwd: 'C:/work' } as never)
+  const ui = await mount($, w.clock)
+  await w.clock.settle()
+  expect(await all(ui)).toContain('Memory unavailable')
+  expect(await ui.find({ type: 'Button', key: 'fold:c:Z' })).toBeDefined()
+  expect(await ui.find({ type: 'Button', key: 'delgroup:Z' })).toBeUndefined() // one press would unfile a running session
+  w.sys.probe = PROBE
+  await w.clock.advance(61_000)
+  await w.clock.settle()
+  expect(await all(ui)).not.toContain('Memory unavailable')
+  expect(await all(ui)).toContain('▸ Z\n(1)')
+  expect(await ui.find({ type: 'Button', key: 'delgroup:Z' })).toBeUndefined()
+  await $.ui.press({ plugin: PLUGIN, key: 'fold:c:Z' })
+  expect(await rowKeys(ui)).toContain('pid:8585')
+  expect(w.store.get('groups')).toEqual({ names: ['Z'], assign: { 'cli-z': 'Z' } })
 })
 
 test('before both reads answered every group is drawn: a group whose sessions look closed stays until that is known', async ($, on) => {
@@ -1151,7 +1398,7 @@ test('the marks: ✓ this session, green ● working, ○ resting, ○ open with
   expect(t).toMatch(/✓\nMoi-même/)
   expect(t).toMatch(/●\nzeta travaille/)
   expect(t).toMatch(/○\nharbor plan 7/)
-  expect(t).toMatch(/○\nsans mémoire\n✎\n↗\n≡\n🗀\n/) // no memory line, no ✕
+  expect(t).toMatch(/○\nsans mémoire\n✎\n🗉\n↗\n≡\n🗀\n/) // no memory line, no ✕
   expect(t).not.toContain('“bonjour”') // cli-2: no process
   expect(await exact(ui, '×')).toBeUndefined()
   expect((await exact(ui, '✓'))?.props.color).toBe('#4792e6')
@@ -1188,19 +1435,19 @@ test('a terminal title through the engine: Claude\'s title when no user title; t
 test('✎ names a session in CliDesk only: it wins over the user\'s and Claude\'s titles; one field at a time; empty brings the title back', async ($, on) => {
   const vfs = pc()
   vfs.set(`${HOME}/projects/C--work-ia/ia.jsonl`, { text: jsonl({ id: 'ia', cwd: 'C:\\work\\ia', entry: 'cli', ai: ['Titre IA'] }), mtime: NOW - 3 * 3600_000 })
-  const { ui, store } = await memTab($, on, vfs, [[3131, 'ia'], [3232, 'cli-2']]) // ia and cli-2 run, no memory row
-  const field = (k: string) => ui.find({ type: 'Input', key: `name:${k}` })
+  const { ui, store, clock } = await memTab($, on, vfs, [[3131, 'ia'], [3232, 'cli-2']]) // ia and cli-2 run, no memory row
+  const field = (k: string) => fieldAt(ui, `name:${k}`)
   // One field at a time; a second ✎ closes it.
-  await $.ui.press({ plugin: PLUGIN, key: 'rename:cli:cli-1' })
+  await tap($, clock, 'rename:cli:cli-1')
   expect((await field('cli:cli-1'))?.props.label).toBe('Name')
-  await $.ui.press({ plugin: PLUGIN, key: 'rename:cli:ia' })
+  await tap($, clock, 'rename:cli:ia')
   expect(await field('cli:cli-1')).toBeUndefined()
   expect(await field('cli:ia')).toBeDefined()
-  await $.ui.press({ plugin: PLUGIN, key: 'rename:cli:ia' })
+  await tap($, clock, 'rename:cli:ia')
   expect(await field('cli:ia')).toBeUndefined()
   // Over the user's title (key: the CLI id), in the row and in the Close question.
-  await $.ui.press({ plugin: PLUGIN, key: 'rename:cli:cli-1' })
-  await $.ui.input({ plugin: PLUGIN, key: 'name:cli:cli-1', text: ' Mon harbor ' })
+  await tap($, clock, 'rename:cli:cli-1')
+  await typeIn($, ui, 'name:cli:cli-1', ' Mon harbor ')
   expect(store.get('names')).toEqual({ 'cli-1': 'Mon harbor' })
   expect(await field('cli:cli-1')).toBeUndefined()
   expect(await all(ui)).toContain('Mon harbor')
@@ -1209,24 +1456,24 @@ test('✎ names a session in CliDesk only: it wins over the user\'s and Claude\'
   expect(await ui.find({ type: 'Text', text: /Close “Mon harbor”\?/ })).toBeDefined()
   await $.ui.press({ plugin: PLUGIN, key: 'killno:pid:5151' })
   // Over Claude's title; an untitled one becomes titled (no folder on line 2).
-  await $.ui.press({ plugin: PLUGIN, key: 'rename:cli:ia' })
-  await $.ui.input({ plugin: PLUGIN, key: 'name:cli:ia', text: 'Mon IA' })
-  await $.ui.press({ plugin: PLUGIN, key: 'rename:cli:cli-2' })
-  await $.ui.input({ plugin: PLUGIN, key: 'name:cli:cli-2', text: 'Mon essai' })
+  await tap($, clock, 'rename:cli:ia')
+  await typeIn($, ui, 'name:cli:ia', 'Mon IA')
+  await tap($, clock, 'rename:cli:cli-2')
+  await typeIn($, ui, 'name:cli:cli-2', 'Mon essai')
   expect((await titleAt(ui, 'cli:cli-2'))?.text).toBe('Mon essai')
   expect((await detAt(ui, 'cli:cli-2'))?.text).toBe(whenText(NOW - 5 * 3600_000, NOW))
   // On a session with no history yet (key: its session id).
-  await $.ui.press({ plugin: PLUGIN, key: 'rename:pid:8585' })
-  await $.ui.input({ plugin: PLUGIN, key: 'name:pid:8585', text: 'Mon zeta' })
+  await tap($, clock, 'rename:pid:8585')
+  await typeIn($, ui, 'name:pid:8585', 'Mon zeta')
   const t = await all(ui)
   expect(t).not.toContain('Titre IA')
   for (const shown of ['Mon IA', 'Mon zeta']) expect(t).toContain(shown)
   expect((await titleAt(ui, 'pid:8585'))?.text).toBe('Mon zeta') // a name wins over « New session »
   expect(store.get('names')).toEqual({ 'cli-1': 'Mon harbor', ia: 'Mon IA', 'cli-2': 'Mon essai', 'cli-z': 'Mon zeta' })
   // An empty name removes it: the title comes back.
-  await $.ui.press({ plugin: PLUGIN, key: 'rename:cli:cli-1' })
+  await tap($, clock, 'rename:cli:cli-1')
   expect((await field('cli:cli-1'))?.props.value).toBe('Mon harbor') // the field holds the name
-  await $.ui.input({ plugin: PLUGIN, key: 'name:cli:cli-1', text: '' })
+  await typeIn($, ui, 'name:cli:cli-1', '')
   expect(Object.keys(store.get('names') as object)).not.toContain('cli-1')
   expect(await all(ui)).toContain('harbor plan 7')
   // Nothing but the store key « names » written.
@@ -1245,19 +1492,463 @@ test('a name given in another session meanwhile is kept when this one saves a na
   const ui = await mount($, w.clock)
   await w.clock.settle()
   w.store.set('names', { 'cli-1': 'A', 'cli-2': 'B' }) // another session's save, after this pane read the names
-  await $.ui.press({ plugin: PLUGIN, key: 'rename:cli:ia' })
-  await $.ui.input({ plugin: PLUGIN, key: 'name:cli:ia', text: 'C' })
+  await tap($, w.clock, 'rename:cli:ia')
+  await typeIn($, ui, 'name:cli:ia', 'C')
   expect(w.store.get('names')).toEqual({ 'cli-1': 'A', 'cli-2': 'B', ia: 'C' })
   expect((await titleAt(ui, 'cli:cli-2'))?.text).toBe('B') // and this pane shows it now
 })
 
 test('a name not saved: « Name not saved. », the name kept in this pane', async ($, on) => {
-  const { ui, toasts, sys } = await memTab($, on)
+  const { ui, toasts, sys, clock } = await memTab($, on)
   sys.storeFails = true
-  await $.ui.press({ plugin: PLUGIN, key: 'rename:cli:cli-1' })
-  await $.ui.input({ plugin: PLUGIN, key: 'name:cli:cli-1', text: 'Nom local' })
+  await tap($, clock, 'rename:cli:cli-1')
+  await typeIn($, ui, 'name:cli:cli-1', 'Nom local')
   expect(toasts.at(-1)).toBe('Name not saved.')
   expect((await titleAt(ui, 'cli:cli-1'))?.text).toBe('Nom local')
+})
+
+// The focus requests made (the pane and the element of each), read from their refusals' log lines.
+const asked = (logs: readonly string[]) => logs.filter(l => l.startsWith('ui.focus ')).map(l => l.split(' refused: ')[0])
+const opensOf = (opens: Record<string, unknown>[]) => opens.map(o => ({ id: o.id, title: o.title, closeOnEscape: o.closeOnEscape, backgroundColor: o.backgroundColor, focus: o.focus }))
+// A field drawn on a press (✎'s `name:<row key>`, 🗉's `note:<row key>`, « + New group… »'s
+// `new-group`): its key may carry the number of its opening, so it is found by that start. Its key
+// and props, or undefined.
+const fieldAt = async (ui: Found, start: string) => {
+  for (const f of await ui.findAll({ type: 'Input' })) {
+    const key = String((f as Keyed).key)
+    if (key === start || key.startsWith(`${start}:`)) return { key, props: f.props }
+  }
+  return undefined
+}
+// Text typed into that field: Enter (its submit), or one change (`kind: 'change'`).
+const typeIn = async ($: Engine, ui: Found, start: string, text: string, kind?: 'change') =>
+  $.ui.input({ plugin: PLUGIN, key: (await fieldAt(ui, start))?.key ?? start, text, ...(kind ? { kind } : {}) })
+// A press, then what it started (a store read, a drawing) settled.
+const tap = async ($: Engine, clock: { settle: () => Promise<void> }, key: string) => {
+  await $.ui.press({ plugin: PLUGIN, key })
+  await clock.settle()
+}
+const AWAY = 'Typing goes to Claude: click this field first.'
+
+test('✎ gives its « Name » field the keyboard: the pane is asked for that field', async ($, on) => {
+  const { ui, logs, clock } = await memTab($, on)
+  await tap($, clock, 'rename:cli:cli-1')
+  const key = (await fieldAt(ui, 'name:cli:cli-1'))?.key
+  expect(key).toBeDefined()
+  expect(asked(logs)).toEqual([`ui.focus clidesk ${key}`, `ui.focus clidesk ${key}`]) // refused here: asked again after an open asking for it
+  await tap($, clock, 'rename:cli:cli-1') // a second ✎ closes the field: nothing asked
+  expect(asked(logs).length).toBe(2)
+})
+
+test('« + New group… » gives its « New group » field the keyboard', async ($, on) => {
+  const { ui, logs, clock } = await memTab($, on)
+  await $.ui.press({ plugin: PLUGIN, key: 'file:cli:cli-1' })
+  await tap($, clock, 'move:cli-1: new')
+  const key = (await fieldAt(ui, 'new-group'))?.key
+  expect(key).toBeDefined()
+  expect(asked(logs)).toEqual([`ui.focus clidesk ${key}`, `ui.focus clidesk ${key}`])
+})
+
+test('« + New group… » by a click: its « New group » field drawn under the strip and asked the keyboard; a name and Enter make the group and file the session', async ($, on) => {
+  const { ui, logs, clock, store } = await memTab($, on)
+  await $.ui.press({ plugin: PLUGIN, key: 'file:cli:cli-1' })
+  expect((await ui.find({ type: 'Button', key: 'move:cli-1: new' }))?.text).toBe('+ New group…')
+  await tap($, clock, 'move:cli-1: new')
+  const f = await fieldAt(ui, 'new-group')
+  expect(f?.props.label).toBe('New group')
+  expect(asked(logs)).toEqual([`ui.focus clidesk ${f?.key}`, `ui.focus clidesk ${f?.key}`])
+  expect((await moveButtons(ui)).map(b => b.text)).toEqual(['◉ No group', '+ New group…']) // the strip stays above it
+  await typeIn($, ui, 'new-group', 'Docs')
+  expect(store.get('groups')).toEqual({ names: ['Docs'], assign: { 'cli-1': 'Docs' } })
+  expect(await fieldAt(ui, 'new-group')).toBeUndefined()
+  expect(await moveButtons(ui)).toEqual([])
+})
+
+test('« New group » says its limit: its placeholder holds « 40 characters »; a longer name is cut at 40', async ($, on) => {
+  const { ui, clock, store } = await memTab($, on)
+  await $.ui.press({ plugin: PLUGIN, key: 'file:cli:cli-1' })
+  await tap($, clock, 'move:cli-1: new')
+  expect(String((await fieldAt(ui, 'new-group'))?.props.placeholder)).toContain('40 characters')
+  await typeIn($, ui, 'new-group', 'x'.repeat(45))
+  expect(store.get('groups')).toEqual({ names: ['x'.repeat(40)], assign: { 'cli-1': 'x'.repeat(40) } })
+})
+
+test('✕ gives « Cancel » the keyboard: Enter there cancels, nothing is closed; refused, a toast (a button, not a field: no line)', async ($, on) => {
+  const { ui, logs, kills, clock, toasts } = await memTab($, on)
+  await $.ui.press({ plugin: PLUGIN, key: 'kill:pid:5151' })
+  await clock.settle()
+  expect(asked(logs)).toEqual(['ui.focus clidesk killno:pid:5151', 'ui.focus clidesk killno:pid:5151'])
+  expect(toasts).toEqual(['Click “Cancel” to use it: typing goes to Claude.'])
+  expect(await exact(ui, AWAY)).toBeUndefined()
+  await $.ui.press({ plugin: PLUGIN, key: 'killno:pid:5151' })
+  await clock.settle()
+  expect(kills()).toEqual([])
+  expect(await ui.find({ type: 'Button', key: 'killyes:pid:5151' })).toBeUndefined()
+})
+
+test('a refused focus: the pane is opened again asking for the keyboard (same title, colour and Escape), the field asked again; refused twice, no toast, the field drawn', async ($, on) => {
+  const { ui, logs, opens, toasts, clock } = await memTab($, on)
+  await tap($, clock, 'rename:cli:cli-1')
+  const key = (await fieldAt(ui, 'name:cli:cli-1'))?.key
+  expect(key).toBeDefined()
+  expect(asked(logs)).toEqual([`ui.focus clidesk ${key}`, `ui.focus clidesk ${key}`])
+  expect(opensOf(opens)).toEqual([{ id: 'clidesk', title: 'CliDesk', closeOnEscape: true, backgroundColor: PAPER, focus: true }])
+  expect(toasts).toEqual([])
+})
+
+test('a field the pane opened again already holds (its own focus came first): no toast, no line, the field drawn', async ($, on) => {
+  const { ui, logs, opens, toasts, clock, sys } = await memTab($, on)
+  sys.focused = true // the pane opened again with `focus` got the keys: the field's autoFocus took them
+  await tap($, clock, 'rename:cli:cli-1')
+  const key = (await fieldAt(ui, 'name:cli:cli-1'))?.key
+  expect(key).toBeDefined()
+  expect(asked(logs)).toEqual([`ui.focus clidesk ${key}`, `ui.focus clidesk ${key}`])
+  expect(opensOf(opens)).toEqual([{ id: 'clidesk', title: 'CliDesk', closeOnEscape: true, backgroundColor: PAPER, focus: true }])
+  expect(toasts).toEqual([])
+  expect(await exact(ui, AWAY)).toBeUndefined()
+})
+
+test('while a field is open each row keeps its ✕ as drawn: a session turning working keeps it (its Close then ends nothing), one turning resting gets none; both follow once the field closes', async ($, on) => {
+  const { ui, vfs, clock, kills, toasts } = await memTab($, on)
+  const harbor = `${HOME}/sessions/5151.json`
+  const zeta = `${HOME}/sessions/8585.json`
+  expect(await ui.find({ type: 'Button', key: 'kill:pid:5151' })).toBeDefined() // resting
+  expect(await ui.find({ type: 'Button', key: 'kill:pid:8585' })).toBeUndefined() // working
+  await tap($, clock, 'rename:pid:8585') // a field open, on another row
+  expect(await fieldAt(ui, 'name:pid:8585')).toBeDefined()
+  vfs.set(harbor, { text: (vfs.get(harbor)?.text ?? '').replace('"idle"', '"busy"'), mtime: NOW })
+  vfs.set(zeta, { text: (vfs.get(zeta)?.text ?? '').replace('"busy"', '"idle"'), mtime: NOW })
+  await clock.advance(31_000) // the memory is read again
+  await clock.settle()
+  expect(await all(ui)).toMatch(/●\nharbor plan 7/) // read: harbor now works
+  expect(await ui.find({ type: 'Button', key: 'kill:pid:5151' })).toBeDefined() // still drawn while the field is open
+  expect(await ui.find({ type: 'Button', key: 'kill:pid:8585' })).toBeUndefined()
+  expect(await fieldAt(ui, 'name:pid:8585')).toBeDefined()
+  // The kept ✕ still asks, and « Yes, close » re-reads: harbor works now, nothing ends.
+  await $.ui.press({ plugin: PLUGIN, key: 'kill:pid:5151' })
+  await $.ui.press({ plugin: PLUGIN, key: 'killyes:pid:5151' })
+  await clock.settle()
+  expect(kills()).toEqual([])
+  expect(toasts.at(-1)).toBe('The session changed: nothing was closed.')
+  // The field closed: each row draws its ✕ as it is now.
+  await tap($, clock, 'rename:pid:8585')
+  expect(await fieldAt(ui, 'name:pid:8585')).toBeUndefined()
+  expect(await ui.find({ type: 'Button', key: 'kill:pid:5151' })).toBeUndefined()
+  expect(await ui.find({ type: 'Button', key: 'kill:pid:8585' })).toBeDefined()
+})
+
+test('while a field is open a group keeps its ✕ as drawn: a kept ✕ deletes nothing once the group lists a session (a toast says so); its « + » comes once the field closes', async ($, on) => {
+  const w = world(on, pc())
+  w.store.set('groups', { names: ['Vide'], assign: {} })
+  await $.session.start({ source: 'startup', cwd: 'C:/work' } as never)
+  const ui = await mount($, w.clock)
+  await w.clock.settle()
+  expect(await all(ui)).toContain('▸ VIDE\n(0)\n✕')
+  await tap($, w.clock, 'rename:pid:8585') // a field open, under « No group »
+  w.store.set('groups', { names: ['Vide'], assign: { 'cli-1': 'Vide' } }) // another pane files harbor in it
+  await w.clock.advance(61_000) // the store read again
+  await w.clock.settle()
+  expect(await all(ui)).toContain('▸ VIDE\n(1)\n✕')
+  expect(await ui.find({ type: 'Button', key: 'plus:Vide' })).toBeUndefined()
+  await $.ui.press({ plugin: PLUGIN, key: 'delgroup:Vide' })
+  await w.clock.settle()
+  expect(w.toasts.at(-1)).toBe('The group changed: nothing was deleted.')
+  expect(w.store.get('groups')).toEqual({ names: ['Vide'], assign: { 'cli-1': 'Vide' } })
+  await tap($, w.clock, 'rename:pid:8585') // closed
+  expect(await all(ui)).toContain('▸ VIDE\n(1)\n+')
+  expect(await ui.find({ type: 'Button', key: 'delgroup:Vide' })).toBeUndefined()
+})
+
+test('a row with no ✕ keeps ✕\'s place: a blank as wide as ✕\'s glyph and its space, counted in the title\'s room (52 columns)', async ($, on) => {
+  const { clock } = longWorld(on)
+  await $.session.start({ source: 'startup', cwd: 'C:/work' } as never)
+  const ui = await $.ui.mount({ plugin: PLUGIN, surface: 'terminal', component: 'Pane', props: { ...PANE, bodyColumns: 52 }, requestId: PLUGIN })
+  await clock.settle()
+  await clock.settle()
+  await clock.settle()
+  // A row's last action slot: the last keyed symbol Box (`tip:…`) or blank (`nokill:…`) drawn after its
+  // `acts:` Box and before the next row or section (a child element carries no key).
+  const last = async (k: string) => {
+    const keys = (await ui.findAll({ type: 'Box' })).map(b => String((b as Keyed).key))
+    const after = keys.slice(keys.indexOf(`acts:${k}`) + 1)
+    const end = after.findIndex(x => /^(acts|row|fh):/.test(x))
+    return (end < 0 ? after : after.slice(0, end)).filter(x => /^(tip|nokill):/.test(x)).at(-1)
+  }
+  expect(await last('cli:cli-1')).toBe('tip:kill:pid:5151') // resting: ✕ last
+  // Open with no memory row, working, this session: the blank in ✕'s place.
+  for (const k of ['cli:cli-2', 'pid:8585', 'pid:6262']) {
+    expect([k, await last(k)]).toEqual([k, `nokill:${k}`])
+    const blank = await ui.find({ type: 'Box', key: `nokill:${k}` })
+    expect([k, blank?.props.width, blank?.props.flexShrink, blank?.text]).toEqual([k, 2, 0, ''])
+  }
+  expect(seen(await ui.find({ type: 'Box', key: 'acts:cli:cli-2' }))).toBe('✎🗉↗≡🗀')
+  await fitsWidth(ui as never, 'cli:cli-2', 48, 6) // the blank counted as ✕
+})
+
+test('each opening of ✎, 🗉 and « + New group… » draws a field key never drawn before, and asks the keyboard for that key', async ($, on) => {
+  const { ui, logs, clock } = await memTab($, on)
+  const keys: string[] = []
+  const open = async (press: string, start: string) => {
+    await tap($, clock, press)
+    const key = (await fieldAt(ui, start))?.key
+    expect([start, key === undefined]).toEqual([start, false])
+    keys.push(key ?? '')
+    expect(asked(logs).at(-1)).toBe(`ui.focus clidesk ${key}`)
+  }
+  for (let i = 0; i < 2; i++) {
+    await open('rename:cli:cli-1', 'name:cli:cli-1')
+    await tap($, clock, 'rename:cli:cli-1') // closed
+    await open('notes:cli:cli-1', 'note:cli:cli-1')
+    await tap($, clock, 'notes:cli:cli-1') // closed
+    await tap($, clock, 'file:cli:cli-1')
+    await open('move:cli-1: new', 'new-group')
+    await tap($, clock, 'file:cli:cli-1') // the strip and its field closed
+  }
+  expect(keys.length).toBe(6)
+  expect(new Set(keys).size).toBe(6)
+})
+
+test('a name and a note saved in the store after this pane read them: ✎ and 🗉 open their field holding the newer text', async ($, on) => {
+  const { ui, store, clock } = await memTab($, on)
+  store.set('names', { 'cli-1': 'Newer name' }) // another pane, after this pane's reading of the names
+  store.set('notes', { 'cli-1': 'Newer note' }) // and of the notes (read again only at the next refresh)
+  await tap($, clock, 'rename:cli:cli-1')
+  expect((await fieldAt(ui, 'name:cli:cli-1'))?.props.value).toBe('Newer name')
+  await tap($, clock, 'notes:cli:cli-1')
+  expect((await fieldAt(ui, 'note:cli:cli-1'))?.props.value).toBe('Newer note')
+  store.set('notes', { 'cli-1': 'Newest note' }) // again, while the field is open: kept for its next opening
+  await typeIn($, ui, 'note:cli:cli-1', 'Mine', 'change')
+  expect(store.get('notes')).toEqual({ 'cli-1': 'Mine' })
+  await typeIn($, ui, 'note:cli:cli-1', 'Mine, then Enter') // saved, the field closed
+  await tap($, clock, 'notes:cli:cli-1')
+  expect((await fieldAt(ui, 'note:cli:cli-1'))?.props.value).toBe('Mine, then Enter')
+})
+
+test('focus refused twice, the pane not holding the keys: a line under the field says where typing goes, no toast; a change in the field removes it; the keys lost at a refresh bring it back', async ($, on) => {
+  const { ui, toasts, clock, sys, opens, logs } = await memTab($, on)
+  await tap($, clock, 'rename:cli:cli-1')
+  const line = await exact(ui, AWAY)
+  expect(line?.props.color).toBe('#9a6700') // the warning colour
+  expect(toasts).toEqual([])
+  const boxes = (await ui.findAll({ type: 'Box' })).map(b => String((b as Keyed).key))
+  expect(boxes[boxes.indexOf('name-box:cli:cli-1') + 1]).toBe('away-box:cli:cli-1') // right under the field
+  await typeIn($, ui, 'name:cli:cli-1', 'Mo', 'change')
+  await clock.settle()
+  expect(await exact(ui, AWAY)).toBeUndefined()
+  // Held by the pane at the next refresh: no line; lost at the one after: the line again, nothing asked.
+  sys.focused = true
+  await clock.advance(31_000)
+  await clock.settle()
+  expect(await exact(ui, AWAY)).toBeUndefined()
+  const before = [opens.length, asked(logs).length]
+  sys.focused = false
+  await clock.advance(31_000)
+  await clock.settle()
+  expect(await exact(ui, AWAY)).toBeDefined()
+  expect([opens.length, asked(logs).length]).toEqual(before) // the keys never asked back by the pane itself
+  expect(toasts).toEqual([])
+  // Closed (a second ✎): the line goes with it.
+  await tap($, clock, 'rename:cli:cli-1')
+  expect(await exact(ui, AWAY)).toBeUndefined()
+})
+
+// ---------- Notes (🗉, store « notes ») ----------
+
+// A row's note glyph: its Button (`notes:<row key>`), the hover card of its `tip` Box.
+const noteAt = async (ui: Finder, k: string) => {
+  const b = await ui.find({ type: 'Button', key: `notes:${k}` })
+  const card = ((await ui.find({ type: 'Box', key: `tip:notes:${k}` }))?.children ?? []).find(c => (c as El).type === 'Box') as El | undefined
+  return { k, text: b?.text, label: b?.props.label, dim: b?.props.dimColor, card: card ? textOf(card) : undefined, display: card?.props.display }
+}
+const noteField = (ui: Found, k: string) => fieldAt(ui, `note:${k}`)
+
+test('🗉 sits next to ✎ wherever ✎ is (a row, this session, a « New session »): « Notes », pale with no note, dark with one, the note never on the row', async ($, on) => {
+  const vfs = pc()
+  vfs.set(`${HOME}/projects/C--work-alpha/self-id.jsonl`, { text: jsonl({ id: 'self-id', cwd: 'C:\\work\\alpha', entry: 'cli', title: 'Moi-même' }), mtime: NOW })
+  const w = world(on, vfs)
+  w.store.set('notes', { 'cli-1': 'Fix the export' })
+  await $.session.start({ source: 'startup', cwd: 'C:/work' } as never)
+  const ui = await mount($, w.clock)
+  await w.clock.settle()
+  expect(seen(await ui.find({ type: 'Box', key: 'acts:cli:cli-1' }))).toBe('✎🗉↗≡🗀✕')
+  expect(seen(await ui.find({ type: 'Box', key: 'acts:cli:self-id' }))).toBe('✎🗉≡🗀')
+  expect(seen(await ui.find({ type: 'Box', key: 'acts:pid:8585' }))).toBe('✎🗉🗀')
+  const glyph = { text: '🗉 ', label: 'Notes', card: 'Notes', display: 'none' }
+  expect(await noteAt(ui, 'cli:cli-1')).toEqual({ k: 'cli:cli-1', ...glyph, dim: false })
+  expect(await noteAt(ui, 'cli:self-id')).toEqual({ k: 'cli:self-id', ...glyph, dim: true })
+  expect(await noteAt(ui, 'pid:8585')).toEqual({ k: 'pid:8585', ...glyph, dim: true })
+  expect(seen(await ui.find({ type: 'Box', key: 'row:cli:cli-1' }))).not.toContain('Fix the export') // not on line 1
+})
+
+test('🗉 shows « Note » under the row holding the stored note and asks the keyboard for it; ✎ and 🗉 never open together; a second press, Enter or the pane\'s close closes it', async ($, on) => {
+  const w = world(on, pc())
+  w.store.set('notes', { 'cli-1': 'Fix the export\nthen the docs' })
+  await $.session.start({ source: 'startup', cwd: 'C:/work' } as never)
+  const ui = await mount($, w.clock)
+  await w.clock.settle()
+  expect(await noteField(ui, 'cli:cli-1')).toBeUndefined()
+  await tap($, w.clock, 'notes:cli:cli-1')
+  await w.clock.settle()
+  const f = await noteField(ui, 'cli:cli-1')
+  expect([f?.props.label, f?.props.value, f?.props.rows, f?.props.autoFocus]).toEqual(['Note', 'Fix the export\nthen the docs', 4, true])
+  expect((await ui.find({ type: 'Box', key: 'note-box:cli:cli-1' }))?.props.backgroundColor).toBe(FIELD)
+  expect(asked(w.logs)).toEqual([`ui.focus clidesk ${f?.key}`, `ui.focus clidesk ${f?.key}`])
+  // ✎ closes the note field; 🗉 closes ✎'s.
+  await tap($, w.clock, 'rename:cli:cli-1')
+  expect(await noteField(ui, 'cli:cli-1')).toBeUndefined()
+  expect(await fieldAt(ui, 'name:cli:cli-1')).toBeDefined()
+  await tap($, w.clock, 'notes:cli:cli-1')
+  expect(await fieldAt(ui, 'name:cli:cli-1')).toBeUndefined()
+  expect(await noteField(ui, 'cli:cli-1')).toBeDefined()
+  // A second press closes it.
+  await tap($, w.clock, 'notes:cli:cli-1')
+  expect(await noteField(ui, 'cli:cli-1')).toBeUndefined()
+  // Enter saves the text and closes it.
+  await tap($, w.clock, 'notes:cli:cli-1')
+  await typeIn($, ui, 'note:cli:cli-1', 'Fix the export')
+  expect(await noteField(ui, 'cli:cli-1')).toBeUndefined()
+  expect(w.store.get('notes')).toEqual({ 'cli-1': 'Fix the export' })
+  // The pane's close closes it.
+  await tap($, w.clock, 'notes:cli:cli-1')
+  expect(await noteField(ui, 'cli:cli-1')).toBeDefined()
+  expect((await $.command.run({ command: 'clidesk', args: '' } as never)).text).toBe('CliDesk closed.')
+  await w.clock.settle()
+  expect(await noteField(ui, 'cli:cli-1')).toBeUndefined()
+})
+
+test('a change in « Note » is saved at once, no Enter, as typed (spaces and new lines kept), under the session id; the field keeps it through a refresh', async ($, on) => {
+  const { ui, store, clock } = await memTab($, on)
+  await tap($, clock, 'notes:cli:cli-1')
+  await typeIn($, ui, 'note:cli:cli-1', 'Fix', 'change')
+  expect(store.get('notes')).toEqual({ 'cli-1': 'Fix' })
+  const typed = '  Fix the export\n- then the docs  '
+  await typeIn($, ui, 'note:cli:cli-1', typed, 'change')
+  expect(store.get('notes')).toEqual({ 'cli-1': typed })
+  await clock.advance(61_000) // the store read again
+  await clock.settle()
+  expect((await noteField(ui, 'cli:cli-1'))?.props.value).toBe(typed)
+  expect((await noteAt(ui, 'cli:cli-1')).dim).toBe(false)
+  // A session with no history yet: under its session id, not its row key; one field at a time.
+  await tap($, clock, 'notes:pid:8585')
+  expect(await noteField(ui, 'cli:cli-1')).toBeUndefined()
+  await typeIn($, ui, 'note:pid:8585', 'zeta', 'change')
+  expect(store.get('notes')).toEqual({ 'cli-1': typed, 'cli-z': 'zeta' })
+  expect([...store.keys()].sort()).toEqual(['notes']) // nothing else written
+})
+
+test('a blank note is deleted; a note over 4,000 characters is saved as its first 4,000', async ($, on) => {
+  const w = world(on, pc())
+  w.store.set('notes', { 'cli-1': 'old', 'cli-z': 'zeta' })
+  await $.session.start({ source: 'startup', cwd: 'C:/work' } as never)
+  const ui = await mount($, w.clock)
+  await w.clock.settle()
+  await tap($, w.clock, 'notes:cli:cli-1')
+  await typeIn($, ui, 'note:cli:cli-1', ' \n  ', 'change')
+  expect(w.store.get('notes')).toEqual({ 'cli-z': 'zeta' })
+  await tap($, w.clock, 'notes:cli:cli-1') // closed: pale, no note
+  expect((await noteAt(ui, 'cli:cli-1')).dim).toBe(true)
+  await tap($, w.clock, 'notes:cli:cli-1')
+  const long = `${'a'.repeat(3999)}bc${'d'.repeat(999)}`
+  await typeIn($, ui, 'note:cli:cli-1', long, 'change')
+  const saved = (w.store.get('notes') as Record<string, string>)['cli-1']
+  expect([long.length, saved?.length, saved?.endsWith('ab')]).toEqual([5000, 4000, true])
+})
+
+test('a note saved in another pane for another session, after this pane read the notes, is kept by this pane\'s save', async ($, on) => {
+  const w = world(on, pc())
+  w.store.set('notes', { 'cli-x': 'x' })
+  await $.session.start({ source: 'startup', cwd: 'C:/work' } as never)
+  const ui = await mount($, w.clock)
+  await w.clock.settle()
+  w.store.set('notes', { 'cli-x': 'x', 'cli-z': 'from another pane' }) // another pane, after this one's last read
+  await tap($, w.clock, 'notes:cli:cli-1')
+  await typeIn($, ui, 'note:cli:cli-1', 'mine', 'change')
+  expect(w.store.get('notes')).toEqual({ 'cli-x': 'x', 'cli-z': 'from another pane', 'cli-1': 'mine' })
+  expect((await noteAt(ui, 'pid:8585')).dim).toBe(false) // and this pane shows it now
+})
+
+test('a store « notes » that is not an object of strings reads as no note: the pane draws, 🗉 pale, its field empty', async ($, on) => {
+  const w = world(on, pc())
+  w.store.set('notes', ['cli-1', 'Fix'])
+  await $.session.start({ source: 'startup', cwd: 'C:/work' } as never)
+  const ui = await mount($, w.clock)
+  await w.clock.settle()
+  expect(await all(ui)).toContain('harbor plan 7')
+  expect((await noteAt(ui, 'cli:cli-1')).dim).toBe(true)
+  w.store.set('notes', { 'cli-1': 42, 'cli-x': { text: 'x' }, 'cli-z': 'zeta' })
+  await w.clock.advance(61_000) // the store read again
+  await w.clock.settle()
+  expect([(await noteAt(ui, 'cli:cli-1')).dim, (await noteAt(ui, 'pid:7373')).dim, (await noteAt(ui, 'pid:8585')).dim]).toEqual([true, true, false])
+  await tap($, w.clock, 'notes:cli:cli-1')
+  expect((await noteField(ui, 'cli:cli-1'))?.props.value).toBe('')
+})
+
+test('a note not saved: « Note not saved. » once, the text left in the field', async ($, on) => {
+  const { ui, toasts, sys, clock } = await memTab($, on)
+  sys.storeFails = true
+  await tap($, clock, 'notes:cli:cli-1')
+  await typeIn($, ui, 'note:cli:cli-1', 'Fix', 'change')
+  await typeIn($, ui, 'note:cli:cli-1', 'Fix the', 'change')
+  expect(toasts.filter(t => t === 'Note not saved.')).toEqual(['Note not saved.'])
+  expect((await noteField(ui, 'cli:cli-1'))?.props.value).toBe('Fix the')
+  expect((await noteAt(ui, 'cli:cli-1')).dim).toBe(false)
+})
+
+// A session's note line: its keyed Box (the kit keeps no key on a Text), its text, colour, wrap and indent.
+const noteLine = async (ui: Finder, k: string) => {
+  const box = await ui.find({ type: 'Box', key: `note-line:${k}` })
+  if (!box) return undefined
+  const t = box.children[0] as El
+  return { text: textOf(t), color: t.props.color, wrap: t.props.wrap, pad: box.props.paddingLeft }
+}
+// The keyed Boxes of a session block and the lines under it, in drawing order.
+const blockKeys = async (ui: Found) =>
+  (await ui.findAll({ type: 'Box' })).map(b => String((b as Keyed).key)).filter(k => /^(row|det-box|note-line):/.test(k))
+
+test('a session with a note shows its first non-blank line in grey under line 2, indented as it, one line cut at the pane\'s edge; none with no note, none while its note field is open', async ($, on) => {
+  const w = world(on, pc())
+  w.store.set('notes', { 'cli-1': '\n  first\nsecond', 'cli-z': `${'z'.repeat(4000)}` })
+  await $.session.start({ source: 'startup', cwd: 'C:/work' } as never)
+  const ui = await mount($, w.clock)
+  await w.clock.settle()
+  const pad = (await ui.find({ type: 'Box', key: 'det-box:cli:cli-1' }))?.props.paddingLeft
+  expect(await noteLine(ui, 'cli:cli-1')).toEqual({ text: 'first', color: PALETTES.white.MUTE, wrap: 'truncate-end', pad })
+  const keys = await blockKeys(ui)
+  expect(keys.slice(keys.indexOf('row:cli:cli-1'), keys.indexOf('row:cli:cli-1') + 3)).toEqual(['row:cli:cli-1', 'det-box:cli:cli-1', 'note-line:cli:cli-1'])
+  // One line: a note of 4,000 characters on one line is cut at the pane's edge (86 columns inside its margins).
+  const long = await noteLine(ui, 'pid:8585')
+  expect(long?.text.endsWith('…')).toBe(true)
+  expect((long?.pad as number) + (long?.text.length ?? 0)).toBeLessThanOrEqual(rule().length)
+  // No note, no line: each line is its own session's.
+  expect(keys.filter(k => k.startsWith('note-line:')).sort()).toEqual(['note-line:cli:cli-1', 'note-line:pid:8585'])
+  // While its note field is open the line goes; closed, it is back.
+  await tap($, w.clock, 'notes:cli:cli-1')
+  await w.clock.settle()
+  expect(await noteField(ui, 'cli:cli-1')).toBeDefined()
+  expect(await noteLine(ui, 'cli:cli-1')).toBeUndefined()
+  expect((await noteLine(ui, 'pid:8585'))?.text.startsWith('zzz')).toBe(true)
+  await tap($, w.clock, 'notes:cli:cli-1')
+  expect((await noteLine(ui, 'cli:cli-1'))?.text).toBe('first')
+  expect(HELP.join('\n')).toMatch(/first line shows in grey under the session/) // the guide says so
+})
+
+test('🗉, a text typed, Enter: the note line shows its new first line at once, with no refresh', async ($, on) => {
+  const w = world(on, pc())
+  await $.session.start({ source: 'startup', cwd: 'C:/work' } as never)
+  const ui = await mount($, w.clock)
+  await w.clock.settle()
+  expect(await noteLine(ui, 'cli:cli-1')).toBeUndefined()
+  await tap($, w.clock, 'notes:cli:cli-1')
+  await w.clock.settle()
+  await typeIn($, ui, 'note:cli:cli-1', 'Fix the export\nthen the docs')
+  await w.clock.settle() // the save and its drawing; no clock advance, so no refresh
+  expect(await noteField(ui, 'cli:cli-1')).toBeUndefined()
+  expect((await noteLine(ui, 'cli:cli-1'))?.text).toBe('Fix the export')
+  await tap($, w.clock, 'notes:cli:cli-1')
+  await w.clock.settle()
+  await typeIn($, ui, 'note:cli:cli-1', '\nNew first\nFix the export')
+  await w.clock.settle()
+  expect((await noteLine(ui, 'cli:cli-1'))?.text).toBe('New first')
 })
 
 test('an empty session (no title, no request) is not listed and takes no slot; this session stays, ✓ and « this session » even with no memory row', async ($, on) => {
@@ -1277,12 +1968,12 @@ test('an empty session (no title, no request) is not listed and takes no slot; t
   expect(t).toContain('▾ NO GROUP\n(15)') // the 15 slots, « vide » not among them
   expect(await ui.find({ type: 'Button', key: 'rename:cli:vide' })).toBeUndefined()
   expect(await ui.find({ type: 'Box', key: 'row:cli:x11' })).toBeDefined()
-  // This session, empty too and with no memory row: line 1 = its folder, ✓, ✎ ≡, line 2 « this
+  // This session, empty too and with no memory row: line 1 = its folder, ✓, ✎ 🗉 ≡ 🗀, line 2 « this
   // session » (no folder again).
-  expect(t).toContain(`✓\nalpha\n✎\n≡\n🗀\n${whenText(NOW - 30_000, NOW)} · this session`)
+  expect(t).toContain(`✓\nalpha\n✎\n🗉\n≡\n🗀\n${whenText(NOW - 30_000, NOW)} · this session`)
 })
 
-test('layout: a blank line above each group row and « Other Claude programs »; no « Move  + group » row; ✎ ↗ ≡ 🗀 + pale at rest, ≡ dark while unfolded', async ($, on) => {
+test('layout: a blank line above each group row and « Other Claude programs »; no « Move  + group » row; ✎ 🗉 ↗ ≡ 🗀 + pale at rest, ≡ dark while unfolded', async ($, on) => {
   const w = world(on, pc())
   w.store.set('groups', { names: ['G'], assign: {} })
   await $.session.start({ source: 'startup', cwd: 'C:/work' } as never)
@@ -1294,7 +1985,7 @@ test('layout: a blank line above each group row and « Other Claude programs »;
   expect(await ui.find({ type: 'Box', key: 'term-actions' })).toBeUndefined()
   // Pale at rest (the engine Button's dimColor), their Text still dark ink; ✕ red, never pale.
   const dim = async (key: string) => (await ui.find({ type: 'Button', key }))?.props.dimColor
-  for (const key of ['rename:cli:cli-1', 'open:cli:cli-1', 'details:cli:cli-1', 'file:cli:cli-1', 'plus:No group']) expect([key, await dim(key)]).toEqual([key, true])
+  for (const key of ['rename:cli:cli-1', 'notes:cli:cli-1', 'open:cli:cli-1', 'details:cli:cli-1', 'file:cli:cli-1', 'plus:No group']) expect([key, await dim(key)]).toEqual([key, true])
   expect(await dim('kill:pid:5151')).toBeUndefined()
   expect(await dim('delgroup:G')).toBeUndefined()
   // ≡ unfolds the details under the block, and is drawn dark while they are open.
@@ -1697,8 +2388,14 @@ test('RAM split: the Desktop app and its engines (by path, or a pid file naming 
   ], free: 5.7 * 1024 * MB }
   const split = ramSplit(probe, [{ pid: 3, sessionId: 's3', host: 'local_x' }, { pid: 4, sessionId: 's4' }])
   expect(split).toEqual({ desktop: 2048 * MB, terminal: 3072 * MB })
-  expect(memHead(split.desktop, split.terminal, probe.free)).toBe('RAM: Desktop 2.0 GB · Terminal 3.0 GB · Free 5.7 GB')
-  expect(memHead(split.desktop, split.terminal, undefined)).toBe('RAM: Desktop 2.0 GB · Terminal 3.0 GB') // Free unknown: no Free part
+})
+
+test('the RAM line fits one line: « RAM: Desktop 2.0, Terminal 3.0, Free 5.7 GB », no Free part when unknown; 46 characters at most with three values of 10 GB or more', () => {
+  const GB = 1024 * MB
+  expect(memHead(2 * GB, 3 * GB, 5.7 * GB)).toBe('RAM: Desktop 2.0, Terminal 3.0, Free 5.7 GB')
+  expect(memHead(2 * GB, 3 * GB, undefined)).toBe('RAM: Desktop 2.0, Terminal 3.0 GB') // Free unknown: no Free part
+  expect(memHead(10 * GB, 12.5 * GB, 99.9 * GB)).toBe('RAM: Desktop 10.0, Terminal 12.5, Free 99.9 GB')
+  expect(memHead(99.9 * GB, 99.9 * GB, 99.9 * GB).length).toBeLessThanOrEqual(46)
 })
 
 test('memory rows: Desktop app summed first, then sessions by size; titles terminal › name › folder; idle time; unknown state', () => {
@@ -1745,14 +2442,14 @@ const memTab = async ($: Engine, on: On, vfs = pc(), live: [number, string][] = 
 test('memory under each open session: size, cache in words, « this session »; ✕ (Close) only on resting others', async ($, on) => {
   const { ui } = await memTab($, on)
   const t = await all(ui)
-  // The ✎ ↗ ≡ 🗀 ✕ buttons sit between a title and its memory line (their text is drawn as Text).
-  expect(t).toMatch(/harbor plan 7\n✎\n↗\n≡\n🗀\n✕\n400 MB · cache 23 min/) // desktop-gauge's store: 37 min ago
+  // The ✎ 🗉 ↗ ≡ 🗀 ✕ buttons sit between a title and its memory line (their text is drawn as Text).
+  expect(t).toMatch(/harbor plan 7\n✎\n🗉\n↗\n≡\n🗀\n✕\n400 MB · cache 23 min/) // desktop-gauge's store: 37 min ago
   expect((await exact(ui, ' · cache 23 min'))?.props.color).toBe('#59636e') // grey: not low
-  // Open with no history file yet: « New session », the same block, ✎ 🗀 only (no history to
+  // Open with no history file yet: « New session », the same block, ✎ 🗉 🗀 only (no history to
   // copy or read); grey line = folder · RAM · the time its pid file gives (none when it gives none).
-  expect(t).toMatch(new RegExp(`✓\\nNew session\\n✎\\n🗀\\nalpha · 350 MB · ${whenText(NOW, NOW)} · this session`))
-  expect(t).toMatch(/○\nNew session\n✎\n🗀\nx · 100 MB\n/)
-  expect(t).toMatch(new RegExp(`●\\nNew session\\n✎\\n🗀\\nzeta · 50 MB · ${whenText(NOW, NOW)}\\n`))
+  expect(t).toMatch(new RegExp(`✓\\nNew session\\n✎\\n🗉\\n🗀\\nalpha · 350 MB · ${whenText(NOW, NOW)} · this session`))
+  expect(t).toMatch(/○\nNew session\n✎\n🗉\n🗀\nx · 100 MB\n/)
+  expect(t).toMatch(new RegExp(`●\\nNew session\\n✎\\n🗉\\n🗀\\nzeta · 50 MB · ${whenText(NOW, NOW)}\\n`))
   expect(await ui.find({ type: 'Button', key: 'open:pid:8585' })).toBeUndefined()
   // claude.exe with no pid file: one grey line after the groups, its memory, no count.
   expect(t.endsWith('x · 100 MB\nOther Claude programs: 10 MB')).toBe(true) // the last line (Help is on the settings page)
@@ -1825,6 +2522,20 @@ test('Close re-checks just before: a session that woke, changed, or vanished is 
   }
 })
 
+test('Close names a session by the title its row shows: « New session » for one with no history file, in the question and the toast', async ($, on) => {
+  const vfs = pc()
+  // x runs at rest with no history file yet: its pid file names it « nom-du-fichier », its row « New session ».
+  vfs.set(`${HOME}/sessions/7373.json`, { text: JSON.stringify({ pid: 7373, sessionId: 'cli-x', cwd: 'C:\\work\\x', name: 'nom-du-fichier', status: 'idle', statusUpdatedAt: NOW, entrypoint: 'cli' }), mtime: NOW })
+  const { ui, kills, toasts, clock } = await memTab($, on, vfs)
+  expect((await titleAt(ui, 'pid:7373'))?.text).toBe('New session')
+  await $.ui.press({ plugin: PLUGIN, key: 'kill:pid:7373' })
+  expect(await ui.find({ type: 'Text', text: /Close “New session”\?/ })).toBeDefined()
+  await $.ui.press({ plugin: PLUGIN, key: 'killyes:pid:7373' })
+  await clock.settle()
+  expect(kills().map(k => k.argv)).toEqual([['taskkill', '/PID', '7373', '/T', '/F']])
+  expect(toasts.at(-1)).toBe('“New session” closed.')
+})
+
 test('memory probe unreadable: « Memory unavailable » under the title, the sessions still listed', async ($, on) => {
   const w = world(on, pc())
   w.sys.probe = 'pas du json'
@@ -1834,6 +2545,73 @@ test('memory probe unreadable: « Memory unavailable » under the title, the ses
   expect(await ui.find({ type: 'Text', text: 'Memory unavailable' })).toBeDefined()
   expect(await all(ui)).toContain('▾ NO GROUP\n(2)') // not known: every session read listed
   expect(await ui.find({ type: 'Button', key: 'kill:pid:5151' })).toBeUndefined()
+})
+
+// The button above the prompt, mounted beside the pane: its label.
+const bandText = async ($: Engine, clock: { settle: () => Promise<void> }) => {
+  const band = await $.ui.mount({ plugin: PLUGIN, surface: 'terminal', component: 'AbovePrompt', props: BAND })
+  await clock.settle()
+  return (await band.find({ type: 'Button', key: 'open-pane' }))?.text
+}
+
+test('a live session whose pid file does not parse: « Open sessions unknown », every session read listed, no ✕ from that file, no count on the button', async ($, on) => {
+  const vfs = pc()
+  // harbor's live process (in tasklist and the memory probe), its session id under another name.
+  vfs.set(`${HOME}/sessions/5151.json`, { text: JSON.stringify({ pid: 5151, sessionUuid: 'cli-1', cwd: 'C:\\work\\harbor', status: 'idle', entrypoint: 'cli' }), mtime: NOW })
+  const w = world(on, vfs)
+  w.sys.tasklist += '"claude.exe","5151","Console","1","400 K"\r\n'
+  await $.session.start({ source: 'startup', cwd: 'C:/work' } as never)
+  const ui = await mount($, w.clock)
+  await w.clock.settle()
+  const t = await all(ui)
+  expect((await exact(ui, 'Open sessions unknown'))?.props.color).toBe(PALETTES.white.WARN)
+  expect(t.indexOf('Open sessions unknown')).toBeLessThan(t.indexOf(rule())) // in the head, above the rule
+  expect((await titleAt(ui, 'cli:cli-1'))?.text).toBe('harbor plan 7') // its history row
+  expect(t).toContain('“bonjour”') // a recent session with no process: listed while unknown
+  expect(await ui.find({ type: 'Button', key: 'kill:pid:5151' })).toBeUndefined()
+  expect(t).not.toContain('Session histories unavailable')
+  expect(await bandText($, w.clock)).toBe('▤ CliDesk')
+})
+
+test('the projects folder cannot be listed: « Session histories unavailable », RAM line hidden or not; the open sessions still listed from their memory rows', async ($, on) => {
+  const w = world(on, pc())
+  w.sys.unlisted.push(`${HOME}/projects`)
+  w.store.set('settings', { background: 'white', launch: 'ask', ram: 'hidden' })
+  await $.session.start({ source: 'startup', cwd: 'C:/work' } as never)
+  const ui = await mount($, w.clock)
+  await w.clock.settle()
+  const t = await all(ui)
+  expect((await exact(ui, 'Session histories unavailable'))?.props.color).toBe(PALETTES.white.WARN)
+  expect(t.startsWith(`${TITLE_TEXT}\nSession histories unavailable\n${rule()}\n`)).toBe(true) // no RAM line, the line still drawn
+  expect((await titleAt(ui, 'cli:cli-1'))?.text).toBe('harbor plan 7') // from its memory row: its history found by its id
+  expect(t).not.toContain('Open sessions unknown')
+})
+
+test('tasklist answering an error code and the memory probe unreadable: « Open sessions unknown », every session read listed, no count on the button', async ($, on) => {
+  const w = world(on, pc())
+  w.sys.tasklistCode = 1
+  w.sys.probe = 'pas du json'
+  await $.session.start({ source: 'startup', cwd: 'C:/work' } as never)
+  const ui = await mount($, w.clock)
+  await w.clock.settle()
+  const t = await all(ui)
+  expect(t).toContain('Memory unavailable\nOpen sessions unknown')
+  expect(t).toContain('▾ NO GROUP\n(2)') // not known: every session read listed
+  expect(await bandText($, w.clock)).toBe('▤ CliDesk')
+})
+
+test('tasklist failing alone: the memory probe still knows the open sessions: no line, a session with no process left out, the count shown', async ($, on) => {
+  const w = world(on, pc())
+  w.sys.tasklistCode = 1
+  await $.session.start({ source: 'startup', cwd: 'C:/work' } as never)
+  const ui = await mount($, w.clock)
+  await w.clock.settle()
+  const t = await all(ui)
+  expect(t).not.toContain('Open sessions unknown')
+  expect(t).toContain('harbor plan 7')
+  expect(t).not.toContain('“bonjour”') // cli-2: no process
+  // The probe's pid files: 5151, 6262, 7373, 8585 (4242 is a Desktop-hosted engine: not counted).
+  expect(await bandText($, w.clock)).toBe('▤ CliDesk · 4')
 })
 
 // ---------- Notification ----------
@@ -2011,8 +2789,8 @@ test('open sessions with no history yet join their group by id, else « No group
   expect(await ui.find({ type: 'Box', key: 'row:pid:4343' })).toBeUndefined()
   await $.ui.press({ plugin: PLUGIN, key: 'fold:c:G' })
   t = await all(ui)
-  expect(t).toMatch(new RegExp(`▾ G\\n\\(1\\)\\n●\\nNew session\\n✎\\n🗀\\nzeta · 50 MB · ${whenText(NOW, NOW)}`))
-  expect(seen(await ui.find({ type: 'Box', key: 'acts:pid:8585' }))).toBe('✎🗀') // no ↗ ≡: no history yet
+  expect(t).toMatch(new RegExp(`▾ G\\n\\(1\\)\\n●\\nNew session\\n✎\\n🗉\\n🗀\\nzeta · 50 MB · ${whenText(NOW, NOW)}`))
+  expect(seen(await ui.find({ type: 'Box', key: 'acts:pid:8585' }))).toBe('✎🗉🗀') // no ↗ ≡: no history yet
 })
 
 test('model·effort tag: « O5.5·H »; family initial and major.minor; effort L M H X Max; another shape or none → no tag', () => {
@@ -2056,6 +2834,76 @@ test('the tag first on grey line 2: a terminal session from its history tail (a 
   expect((await detAt(ui, 'pid:6262'))?.text).toMatch(/^alpha · 350 MB/) // no history at all: no tag
 })
 
+// A young session's history as it is written: its request (model and effort), its answer (model), then
+// one large record (a prompt snapshot) and a few small lines.
+const K64 = 64 * 1024
+const REQUEST = JSON.stringify({ type: 'api-request', params: { model: 'claude-opus-5-5', output_config: { effort: 'high' } } })
+const ANSWER = JSON.stringify({ type: 'assistant', isSidechain: false, message: { model: 'claude-opus-5-5', content: [{ type: 'text', text: 'ok' }] } })
+const EFFORT_ONLY = JSON.stringify({ type: 'api-request', params: { output_config: { effort: 'high' } } })
+const SNAPSHOT = JSON.stringify({ isSidechain: false, attachment: { type: 'prompt_snapshot', systemPrompt: 's'.repeat(160 * 1024) } })
+const LAST = JSON.stringify({ type: 'system', subtype: 'turn_duration', durationMs: 1200 })
+// One JSON line of exactly `n` characters.
+const padLine = (n: number) => {
+  const head = '{"type":"progress","data":"'
+  return `${head}${'p'.repeat(n - head.length - 2)}"}`
+}
+const harborHead = () => jsonl({ id: 'cli-1', cwd: 'C:\\work\\harbor', entry: 'cli', title: 'harbor plan 7' })
+const harborLine2 = `O5.5·H · 400 MB · cache 23 min · ${whenText(NOW - 2 * 3600_000, NOW)}`
+
+test('the tag of a young session: its model and effort before a 160 KB record are read back from the end', async ($, on) => {
+  const vfs = pc()
+  const text = [harborHead(), REQUEST, ANSWER, SNAPSHOT, LAST].join('\n')
+  expect(text.length - text.lastIndexOf('claude-opus')).toBeGreaterThan(160 * 1024) // beyond the 64 KB tail
+  vfs.set(`${HOME}/projects/C--work-harbor/cli-1.jsonl`, { text, mtime: NOW - 2 * 3600_000 })
+  const w = world(on, vfs)
+  await $.session.start({ source: 'startup', cwd: 'C:/work' } as never)
+  const ui = await mount($, w.clock)
+  await w.clock.settle()
+  expect((await detAt(ui, 'cli:cli-1'))?.text).toBe(harborLine2)
+})
+
+test('the tag read back: a model and an effort each cut by a 64 KB step are still found', async ($, on) => {
+  const vfs = pc()
+  // From the end: the snapshot; the effort's record cut at 3 × 64 KB from the end; the model's record cut at
+  // 4 × 64 KB.
+  const end = `\n${SNAPSHOT}\n${LAST}`
+  const inEffort = EFFORT_ONLY.indexOf('"effort"') + 4
+  const pad2 = 3 * K64 - end.length - 1 - (EFFORT_ONLY.length - inEffort)
+  const inModel = ANSWER.indexOf('claude-opus') + 5
+  const pad1 = 4 * K64 - (ANSWER.length - inModel) - 3 - EFFORT_ONLY.length - pad2 - end.length
+  const text = `${[harborHead(), ANSWER, padLine(pad1), EFFORT_ONLY, padLine(pad2)].join('\n')}${end}`
+  const cut = (needle: string, back: number) => {
+    const at = text.lastIndexOf(needle)
+    const step = text.length - back
+    return at < step && step < at + needle.length
+  }
+  expect([cut('"effort":"high"', 3 * K64), cut('"model":"claude-opus-5-5"', 4 * K64)]).toEqual([true, true])
+  vfs.set(`${HOME}/projects/C--work-harbor/cli-1.jsonl`, { text, mtime: NOW - 2 * 3600_000 })
+  const w = world(on, vfs)
+  await $.session.start({ source: 'startup', cwd: 'C:/work' } as never)
+  const ui = await mount($, w.clock)
+  await w.clock.settle()
+  expect((await detAt(ui, 'cli:cli-1'))?.text).toBe(harborLine2)
+})
+
+test('the tag is read back 1 MB at most: a model and an effort further back give no tag, and no read of that history starts earlier', async ($, on) => {
+  const vfs = pc()
+  // An open session past 30 days (drawn from its memory row, pid 7373), its title in its tail.
+  const path = `${HOME}/projects/C--work-x/cli-x.jsonl`
+  const text = [jsonl({ id: 'cli-x', cwd: 'C:\\work\\x', entry: 'cli' }), REQUEST, ANSWER, ...Array.from({ length: 17 }, () => padLine(K64)), JSON.stringify({ type: 'custom-title', customTitle: 'x far' })].join('\n')
+  expect(text.length - text.lastIndexOf('"effort"')).toBeGreaterThan(MB)
+  vfs.set(path, { text, mtime: NOW - 60 * DAY })
+  const w = world(on, vfs)
+  await $.session.start({ source: 'startup', cwd: 'C:/work' } as never)
+  const ui = await mount($, w.clock)
+  await w.clock.settle()
+  expect((await titleAt(ui, 'cli:cli-x'))?.text).toBe('x far')
+  expect((await detAt(ui, 'cli:cli-x'))?.text).toBe('100 MB') // no tag
+  const reads = w.reads.filter(r => r.path === path)
+  expect(reads.length).toBeGreaterThan(0)
+  for (const r of reads) expect([r.offset, (r.offset ?? 0) >= text.length - MB]).toEqual([r.offset, true])
+})
+
 // ---------- Settings page ----------
 
 const settingsWorld = async ($: Engine, on: On, stored?: unknown, vfs = pc()) => {
@@ -2065,7 +2913,13 @@ const settingsWorld = async ($: Engine, on: On, stored?: unknown, vfs = pc()) =>
   return w
 }
 // Every Text's colour, keyed by its text (the visible ones).
-const colours = async (ui: Found) => (await ui.findAll({ type: 'Text' })).map(t => ({ text: t.text, color: String(t.props.color) }))
+// Every Text's colour, but on the inverse strip, where a Text names none (as `allDark`).
+const colours = async (ui: Found & Finder) => {
+  const ts = await paneTexts(ui)
+  for (const t of ts.filter(x => x.strip)) expect([t.text, t.color]).toEqual([t.text, undefined])
+  expect(ts.length).toBe((await ui.findAll({ type: 'Text' })).length)
+  return ts.filter(x => !x.strip).map(t => ({ text: t.text, color: String(t.color) }))
+}
 
 test('⚙ swaps the list for the settings page and back: title and RAM line on both; labels « Settings » / « Back to sessions »', async ($, on) => {
   const w = await settingsWorld($, on)
@@ -2076,7 +2930,7 @@ test('⚙ swaps the list for the settings page and back: title and RAM line on b
   expect(await all(ui)).toContain('▾ NO GROUP')
   await $.ui.press({ plugin: PLUGIN, key: 'settings' })
   const t = await all(ui)
-  expect(t.startsWith(`${TITLE_TEXT}\nRAM: Desktop 2.5 GB · Terminal 0.9 GB · Free 11.0 GB\n${rule()}\nSETTINGS\n`)).toBe(true)
+  expect(t.startsWith(`${TITLE_TEXT}\nRAM: Desktop 2.5, Terminal 0.9, Free 11.0 GB\n${rule()}\nSETTINGS\n`)).toBe(true)
   expect(t).toContain('\nSETTINGS\nBackground\n◉ White\n○ Cream\n○ Green\n○ Dark\n↗ and + open\n◉ Always ask\n○ Always split right\n○ Always split left\n○ Always split down\n○ Always split up\n○ Always new tab\n○ Always new window\nRAM line\n◉ Shown\n○ Hidden\nUSER GUIDE\n')
   // Each setting's name underlined on its own line, its choices one step in.
   for (const name of ['Background', '↗ and + open', 'RAM line']) expect([name, (await exact(ui, name))?.props.underline]).toEqual([name, true])
@@ -2166,7 +3020,7 @@ test('an unknown settings shape: the pane opens white, Ask (the menu), RAM shown
   const ui = await mount($, w.clock)
   expect(await all(ui)).toContain('\nRAM: Desktop')
   await $.ui.press({ plugin: PLUGIN, key: 'open:cli:cli-1' })
-  expect(await ui.find({ type: 'Select', key: 'menu:cli:cli-1' })).toBeDefined()
+  expect(await menuButtons(ui, 'cli:cli-1')).toEqual(PLACES('cli:cli-1'))
 })
 
 test('a background pick saves « settings » and opens the pane again with its colour; every text then in that palette', async ($, on) => {
@@ -2208,18 +3062,18 @@ test('a default launch choice: ↗ opens the copy there at once (fork), « + » 
   await $.ui.press({ plugin: PLUGIN, key: 'open:cli:cli-1' })
   expect(wt()).toEqual([['wt', '-w', '0', 'nt', '-d', 'C:\\work\\harbor', 'claude', '--resume', 'cli-1', '--fork-session']])
   expect(w.toasts.at(-1)).toBe('A copy of the session opened: New tab.')
-  expect(await ui.find({ type: 'Select', key: 'menu:cli:cli-1' })).toBeUndefined()
+  expect(await menuButtons(ui, 'cli:cli-1')).toEqual([])
   await $.ui.press({ plugin: PLUGIN, key: 'plus:No group' })
   expect(wt().at(-1)).toEqual(['wt', '-w', '0', 'nt', '-d', 'C:\\work\\harbor', 'claude'])
   expect(w.toasts.at(-1)).toBe('New session started: New tab.')
-  expect(await ui.find({ type: 'Select', key: 'menu:group:No group' })).toBeUndefined()
+  expect(await menuButtons(ui, 'group:No group')).toEqual([])
   // Back to « Ask »: the six-choice menu again, nothing launched on the press.
   await $.ui.press({ plugin: PLUGIN, key: 'settings' })
   await $.ui.press({ plugin: PLUGIN, key: 'set:launch:ask' })
   await $.ui.press({ plugin: PLUGIN, key: 'settings' })
   await $.ui.press({ plugin: PLUGIN, key: 'open:cli:cli-1' })
   expect(wt().length).toBe(2)
-  expect((await ui.find({ type: 'Select', key: 'menu:cli:cli-1' }))?.props.options).toEqual(LAUNCH_CHOICES)
+  expect(await menuButtons(ui, 'cli:cli-1')).toEqual(PLACES('cli:cli-1'))
 })
 
 test('a default launch choice read from the store: ↗ on a row from its memory row opens its copy at once too', async ($, on) => {
@@ -2246,7 +3100,7 @@ test('RAM Hidden: no RAM line; the memory reads go on (a session known only by i
   expect(t).not.toMatch(/RAM:|Measuring memory|Memory unavailable/)
   expect(t.startsWith(`${TITLE_TEXT}\n${rule()}\n▾ NO GROUP\n`)).toBe(true) // the rule stays
   // zeta (pid 8585) has no history: drawn from its memory row alone, its RAM on its grey line.
-  expect(t).toMatch(/●\nNew session\n✎\n🗀\nzeta · 50 MB/)
+  expect(t).toMatch(/●\nNew session\n✎\n🗉\n🗀\nzeta · 50 MB/)
   expect(w.runs.some(r => r.argv[0] === 'powershell.exe')).toBe(true)
 })
 
