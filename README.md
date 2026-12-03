@@ -6,7 +6,7 @@
 > - view your sessions in a blink
 > - manage them: rename, assign to a group, close, see the URLs of their answers and the files changed in their folder
 
-https://github.com/user-attachments/assets/b5e3524b-a157-4500-9988-fe071673e8f7
+https://github.com/user-attachments/assets/a431cdf0-2944-49c7-ac58-4e4f381fd406
 
 | Your open sessions, by group | A session's links and changed files |
 |---|---|
